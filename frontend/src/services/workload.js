@@ -90,6 +90,30 @@ export const workload = {
     }
   },
 
+  getTeamACWRTrends: async (teamId, filters = {}) => {
+    try {
+      const params = new URLSearchParams(
+        Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== '' && value != null))
+      ).toString();
+      const response = await api.get(`/workload/team-acwr-trends/${teamId}${params ? `?${params}` : ''}`);
+      return response.data;
+    } catch (error) {
+      console.error('Error getting team ACWR trends:', error);
+      return { success: false, message: error.response?.data?.message || 'Failed to get team ACWR trends' };
+    }
+  },
+
+  getMonotony: async (athleteId, date = null) => {
+    try {
+      const params = date ? `?date=${date}` : '';
+      const response = await api.get(`/workload/monotony/${athleteId}${params}`);
+      return response.data;
+    } catch (error) {
+      console.error('Error calculating training monotony:', error);
+      return { success: false, message: error.response?.data?.message || 'Failed to calculate training monotony' };
+    }
+  },
+
   // Workload Trends
   getWorkloadTrends: async (athleteId, filters = {}) => {
     try {

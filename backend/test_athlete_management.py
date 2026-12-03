@@ -26,10 +26,18 @@ def main():
             rec.check('Coach views athlete profile', r.status_code == 200)
 
             # Coach updates athlete
-            r = c.put(f'/api/athletes/{athlete_id}', json={'position': 'Fullback', 'jersey_number': 11},
+            r = c.put(f'/api/athletes/{athlete_id}', json={
+                'position': 'Fullback',
+                'jersey_number': 11,
+                'summer_sporting_code': 'Summer Hockey',
+                'winter_sporting_code': 'Winter Netball',
+            },
                       headers=auth_header(coach_token))
             rec.check('Coach updates athlete', r.status_code == 200
                       and r.get_json()['athlete']['position'] == 'Fullback')
+            rec.check('Athlete sporting codes are saved and returned',
+                      r.get_json()['athlete']['summer_sporting_code'] == 'Summer Hockey'
+                      and r.get_json()['athlete']['winter_sporting_code'] == 'Winter Netball')
 
             # Athlete can view and update own profile, not another athlete's
             ath_token, _ = login_athlete(c, ath_username, ath_password)

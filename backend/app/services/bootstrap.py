@@ -9,7 +9,7 @@ from app.authz import (
     SUPER_ADMIN_USERNAME,
     is_super_admin,
 )
-from app.models import User, Sport, SportMetric
+from app.models import InjuryMechanism, User, Sport, SportMetric
 
 SUPER_ADMIN_PASSWORD = 'alsgups,dbreorouEJKS29!!'
 
@@ -107,15 +107,28 @@ DEFAULT_SPORTS = [
         ('High Jump', 'm', 'higher'),
         ('Shot Put', 'm', 'higher'),
     ]),
+    ('Indoor hockey', '🏑', None, []),
+    ('Social soccer', '⚽', None, []),
+    ('Tennis', '🎾', None, []),
+    ('Squash', '🎾', None, []),
+    ('Waterpolo', '🤽', None, []),
+    ('Horse riding', '🐎', None, []),
+    ('Dance', '💃', None, []),
+    ('Gymnastics', '🤸', None, []),
+    ('Cross country running', '🏃', None, []),
+    ('HYROX', '🏋️', None, []),
+    ('Cycling', '🚴', None, []),
 ]
 
 
 def ensure_default_sports():
-    """Seed default sports and their metrics (idempotent: skipped if any sport exists)."""
-    if Sport.query.first():
-        return False
+    """Ensure every built-in sport exists without duplicating configured sports."""
+    existing_names = {sport.name.strip().casefold() for sport in Sport.query.all()}
+    added = False
 
     for name, icon, description, metrics in DEFAULT_SPORTS:
+        if name.strip().casefold() in existing_names:
+            continue
         sport = Sport(
             id=str(uuid.uuid4()),
             name=name,
@@ -131,6 +144,39 @@ def ensure_default_sports():
                 unit=unit,
                 direction=direction,
             ))
+        existing_names.add(name.strip().casefold())
+        added = True
 
-    db.session.commit()
-    return True
+    if added:
+        db.session.commit()
+    return added
+
+
+DEFAULT_INJURY_MECHANISMS = (
+    'Direct contact or collision',
+    'Fall',
+    'Twisting or turning',
+    'Landing',
+    'Sudden acceleration or deceleration',
+    'Overuse or repetitive loading',
+    'Lifting or carrying',
+    'Other',
+)
+
+
+def ensure_default_injury_mechanisms():
+    """Ensure the editable mechanism catalog has its initial options."""
+    existing_names = {
+        mechanism.name.strip().casefold()
+        for mechanism in InjuryMechanism.query.all()
+    }
+    added = False
+    for name in DEFAULT_INJURY_MECHANISMS:
+        if name.casefold() in existing_names:
+            continue
+        db.session.add(InjuryMechanism(id=str(uuid.uuid4()), name=name))
+        existing_names.add(name.casefold())
+        added = True
+    if added:
+        db.session.commit()
+    return added

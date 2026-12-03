@@ -3,16 +3,101 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
-from app.models import User, Athlete, WellnessEntry, Team
+from app.models import User, Athlete, Sport, WellnessEntry, Team, WorkloadSession
+from app.services.readiness import READINESS_FORMULA
 from datetime import date, datetime, timedelta
 import uuid
 
 bp = Blueprint('wellness', __name__, url_prefix='/api/wellness')
 
+
+WELLNESS_SCORE_FIELDS = (
+    'sleep_quality',
+    'upper_body_soreness',
+    'lower_body_soreness',
+    'motivation_level',
+    'non_training_stress',
+    'fatigue',
+    'mood',
+    'nutrition_quality',
+)
+
+SESSION_TYPES = {
+    'training_session': ('training', 'Training session'),
+    'gymnasium_session': ('gymnasium', 'Gymnasium session'),
+    'game': ('match', 'Game'),
+    'social_activity': ('social', 'Social activity'),
+    'club_training_session': ('club_training', 'Club training session'),
+    'club_game': ('club_match', 'Club game'),
+}
+
+
+def _validate_checkin(data):
+    if not isinstance(data, dict):
+        return 'A JSON object is required'
+
+    raw_date = data.get('date', date.today().isoformat())
+    try:
+        checkin_date = date.fromisoformat(raw_date)
+    except (TypeError, ValueError):
+        return 'Date must use YYYY-MM-DD format'
+    if checkin_date > date.today():
+        return 'Check-in date cannot be in the future'
+
+    menstrual_cycle = data.get('menstrual_cycle')
+    if not isinstance(menstrual_cycle, bool):
+        return 'Menstrual cycle must be Yes or No'
+
+    sleep_hours = data.get('sleep_hours')
+    if isinstance(sleep_hours, bool) or not isinstance(sleep_hours, (int, float)):
+        return 'Sleep hours must be a number in 0.5-hour steps'
+    if not 0 <= sleep_hours <= 24 or not float(sleep_hours * 2).is_integer():
+        return 'Sleep hours must be between 0 and 24 in 0.5-hour steps'
+
+    for field in WELLNESS_SCORE_FIELDS:
+        score = data.get(field)
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not float(score).is_integer():
+            return f'{field.replace("_", " ").capitalize()} must be a whole number from 1 to 10'
+        if not 1 <= score <= 10:
+            return f'{field.replace("_", " ").capitalize()} must be a whole number from 1 to 10'
+
+    sessions = data.get('previous_sessions', [])
+    if not isinstance(sessions, list):
+        return 'Previous sessions must be a list'
+    for index, session in enumerate(sessions, start=1):
+        if (
+            not isinstance(session, dict)
+            or not isinstance(session.get('session_type'), str)
+            or session.get('session_type') not in SESSION_TYPES
+        ):
+            return f'Previous session {index} has an invalid session type'
+        rpe = session.get('perceived_exertion')
+        duration = session.get('duration_minutes')
+        sport_id = session.get('sport_id')
+        if isinstance(rpe, bool) or not isinstance(rpe, int) or not 1 <= rpe <= 10:
+            return f'Previous session {index} RPE must be a whole number from 1 to 10'
+        if isinstance(duration, bool) or not isinstance(duration, int) or duration < 1:
+            return f'Previous session {index} duration must be a positive number of minutes'
+        if sport_id and not Sport.query.get(sport_id):
+            return f'Previous session {index} has an invalid sport'
+
+    return None
+
+
+def _entry_with_sessions(entry):
+    sessions = WorkloadSession.query.filter_by(
+        athlete_id=entry.athlete_id,
+        date=entry.date,
+    ).order_by(WorkloadSession.created_at.asc()).all()
+    result = entry.to_dict()
+    result['previous_sessions'] = [session.to_dict() for session in sessions]
+    return result
+
+
 @bp.route('/', methods=['POST'])
 @jwt_required()
 def create_wellness_entry():
-    """Create a new wellness entry"""
+    """Create a daily wellness entry and its related session-load records."""
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
@@ -25,50 +110,66 @@ def create_wellness_entry():
         if not athlete:
             return jsonify({'success': False, 'message': 'Athlete profile not found'}), 404
         
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        validation_error = _validate_checkin(data)
+        if validation_error:
+            return jsonify({'success': False, 'message': validation_error}), 400
+        checkin_date = date.fromisoformat(data.get('date', date.today().isoformat()))
         
-        # Check if entry already exists for today
-        today = date.today()
         existing_entry = WellnessEntry.query.filter_by(
             athlete_id=athlete.id,
-            date=today
+            date=checkin_date
         ).first()
         
         if existing_entry:
             return jsonify({
                 'success': False, 
-                'message': 'Wellness entry already submitted for today',
+                'message': 'Wellness entry already submitted for this date',
                 'entry': existing_entry.to_dict()
             }), 400
         
-        # Create new wellness entry
         wellness_entry = WellnessEntry(
             id=str(uuid.uuid4()),
             athlete_id=athlete.id,
-            date=today,
+            date=checkin_date,
             sleep_hours=data.get('sleep_hours'),
+            menstrual_cycle=data.get('menstrual_cycle'),
             sleep_quality=data.get('sleep_quality'),
-            stress_level=data.get('stress_level'),
-            muscle_soreness=data.get('muscle_soreness'),
+            upper_body_soreness=data.get('upper_body_soreness'),
+            lower_body_soreness=data.get('lower_body_soreness'),
+            non_training_stress=data.get('non_training_stress'),
+            fatigue=data.get('fatigue'),
             nutrition_quality=data.get('nutrition_quality'),
             mood=data.get('mood'),
-            energy_level=data.get('energy_level'),
             motivation_level=data.get('motivation_level'),
-            previous_session_rpe=data.get('previous_session_rpe'),
-            previous_session_duration=data.get('previous_session_duration'),
             notes=data.get('notes')
         )
-        
-        # Calculate readiness score
         wellness_entry.readiness_score = wellness_entry.calculate_readiness_score()
-        
+
+        workload_sessions = []
+        for previous_session in data.get('previous_sessions', []):
+            workload_type, session_name = SESSION_TYPES[previous_session['session_type']]
+            session = WorkloadSession(
+                id=str(uuid.uuid4()),
+                athlete_id=athlete.id,
+                date=checkin_date,
+                sport_id=previous_session.get('sport_id') or None,
+                session_type=workload_type,
+                session_name=session_name,
+                duration_minutes=previous_session['duration_minutes'],
+                perceived_exertion=previous_session['perceived_exertion'],
+                workload_score=previous_session['duration_minutes'] * previous_session['perceived_exertion'],
+            )
+            workload_sessions.append(session)
+
         db.session.add(wellness_entry)
+        db.session.add_all(workload_sessions)
         db.session.commit()
         
         return jsonify({
             'success': True,
             'message': 'Wellness entry submitted successfully',
-            'entry': wellness_entry.to_dict()
+            'entry': _entry_with_sessions(wellness_entry)
         }), 201
         
     except Exception as e:
@@ -150,7 +251,7 @@ def get_wellness_entries():
 @bp.route('/today', methods=['GET'])
 @jwt_required()
 def get_today_wellness():
-    """Get today's wellness entry for the current athlete"""
+    """Get the selected day's wellness entry for the current athlete."""
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
@@ -162,7 +263,14 @@ def get_today_wellness():
         if not athlete:
             return jsonify({'success': False, 'message': 'Athlete profile not found'}), 404
         
-        today = date.today()
+        requested_date = request.args.get('date', date.today().isoformat())
+        try:
+            today = date.fromisoformat(requested_date)
+        except ValueError:
+            return jsonify({'success': False, 'message': 'Date must use YYYY-MM-DD format'}), 400
+        if today > date.today():
+            return jsonify({'success': False, 'message': 'Date cannot be in the future'}), 400
+
         entry = WellnessEntry.query.filter_by(
             athlete_id=athlete.id,
             date=today
@@ -171,11 +279,19 @@ def get_today_wellness():
         return jsonify({
             'success': True,
             'has_submitted': entry is not None,
-            'entry': entry.to_dict() if entry else None
+            'entry': _entry_with_sessions(entry) if entry else None
         })
         
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@bp.route('/readiness-formula', methods=['GET'])
+@jwt_required()
+def get_readiness_formula():
+    """Expose the canonical scoring configuration used by the athlete preview."""
+    return jsonify({'success': True, 'formula': READINESS_FORMULA})
+
 
 @bp.route('/<entry_id>', methods=['GET'])
 @jwt_required()
@@ -246,7 +362,9 @@ def update_wellness_entry(entry_id):
         update_fields = [
             'sleep_hours', 'sleep_quality', 'stress_level', 'muscle_soreness',
             'nutrition_quality', 'mood', 'energy_level', 'motivation_level',
-            'previous_session_rpe', 'previous_session_duration', 'notes'
+            'previous_session_rpe', 'previous_session_duration', 'notes',
+            'menstrual_cycle', 'upper_body_soreness', 'lower_body_soreness',
+            'non_training_stress', 'fatigue'
         ]
         
         for field in update_fields:

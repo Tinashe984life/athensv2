@@ -1,11 +1,98 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
-from app.models import User, Athlete, InjuryRecord, Team
+from app.models import User, Athlete, InjuryMechanism, InjuryRecord, Team
 from datetime import date, datetime, timedelta
 import uuid
 
 bp = Blueprint('injuries', __name__, url_prefix='/api/injuries')
+
+
+def _is_staff_user(user):
+    return user.role in ('coach', 'admin')
+
+
+@bp.route('/mechanisms', methods=['GET'])
+@jwt_required()
+def get_injury_mechanisms():
+    user = User.query.get(get_jwt_identity())
+    query = InjuryMechanism.query
+    if request.args.get('include_inactive') == 'true':
+        if user.role != 'admin':
+            return jsonify({'success': False, 'message': 'Only admins can view inactive mechanisms'}), 403
+    else:
+        query = query.filter_by(is_active=True)
+    mechanisms = query.order_by(InjuryMechanism.name.asc()).all()
+    return jsonify({'success': True, 'mechanisms': [item.to_dict() for item in mechanisms]})
+
+
+@bp.route('/mechanisms', methods=['POST'])
+@jwt_required()
+def create_injury_mechanism():
+    user = User.query.get(get_jwt_identity())
+    if user.role != 'admin':
+        return jsonify({'success': False, 'message': 'Only admins can manage injury mechanisms'}), 403
+    data = request.get_json() or {}
+    name = data.get('name')
+    if not isinstance(name, str) or not name.strip():
+        return jsonify({'success': False, 'message': 'Mechanism name is required'}), 400
+    name = name.strip()
+    duplicate = InjuryMechanism.query.filter(
+        db.func.lower(InjuryMechanism.name) == name.casefold()
+    ).first()
+    if duplicate:
+        return jsonify({'success': False, 'message': 'A mechanism with this name already exists'}), 400
+    mechanism = InjuryMechanism(id=str(uuid.uuid4()), name=name)
+    db.session.add(mechanism)
+    db.session.commit()
+    return jsonify({'success': True, 'mechanism': mechanism.to_dict()}), 201
+
+
+@bp.route('/mechanisms/<mechanism_id>', methods=['PUT'])
+@jwt_required()
+def update_injury_mechanism(mechanism_id):
+    user = User.query.get(get_jwt_identity())
+    if user.role != 'admin':
+        return jsonify({'success': False, 'message': 'Only admins can manage injury mechanisms'}), 403
+    mechanism = InjuryMechanism.query.get(mechanism_id)
+    if not mechanism:
+        return jsonify({'success': False, 'message': 'Mechanism not found'}), 404
+    data = request.get_json() or {}
+    if 'name' in data:
+        name = data.get('name')
+        if not isinstance(name, str) or not name.strip():
+            return jsonify({'success': False, 'message': 'Mechanism name is required'}), 400
+        name = name.strip()
+        duplicate = InjuryMechanism.query.filter(
+            db.func.lower(InjuryMechanism.name) == name.casefold(),
+            InjuryMechanism.id != mechanism.id,
+        ).first()
+        if duplicate:
+            return jsonify({'success': False, 'message': 'A mechanism with this name already exists'}), 400
+        mechanism.name = name
+    if 'is_active' in data:
+        if not isinstance(data['is_active'], bool):
+            return jsonify({'success': False, 'message': 'is_active must be a boolean'}), 400
+        mechanism.is_active = data['is_active']
+    if 'name' not in data and 'is_active' not in data:
+        return jsonify({'success': False, 'message': 'Provide a name or active status'}), 400
+    db.session.commit()
+    return jsonify({'success': True, 'mechanism': mechanism.to_dict()})
+
+
+@bp.route('/mechanisms/<mechanism_id>', methods=['DELETE'])
+@jwt_required()
+def deactivate_injury_mechanism(mechanism_id):
+    user = User.query.get(get_jwt_identity())
+    if user.role != 'admin':
+        return jsonify({'success': False, 'message': 'Only admins can manage injury mechanisms'}), 403
+    mechanism = InjuryMechanism.query.get(mechanism_id)
+    if not mechanism:
+        return jsonify({'success': False, 'message': 'Mechanism not found'}), 404
+    mechanism.is_active = False
+    db.session.commit()
+    return jsonify({'success': True, 'mechanism': mechanism.to_dict()})
+
 
 @bp.route('/', methods=['POST'])
 @jwt_required()
@@ -15,33 +102,29 @@ def create_injury():
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
         
-        # Only coaches, admins, and the athlete themselves can create injuries
-        if user.role not in ['coach', 'admin']:
-            # Check if athlete is creating their own injury record
+        data = request.get_json() or {}
+        is_staff = _is_staff_user(user)
+        if user.role == 'athlete':
             athlete = Athlete.query.filter_by(user_id=current_user_id).first()
             if not athlete:
-                return jsonify({'success': False, 'message': 'Unauthorized'}), 403
-        
-        data = request.get_json()
-        required_fields = ['athlete_id', 'injury_type', 'body_part', 'severity']
-        for field in required_fields:
-            if field not in data:
-                return jsonify({'success': False, 'message': f'Missing required field: {field}'}), 400
-        
-        # Check if athlete exists
-        athlete = Athlete.query.get(data['athlete_id'])
-        if not athlete:
-            return jsonify({'success': False, 'message': 'Athlete not found'}), 404
-        
-        # Check permissions
-        if user.role == 'coach':
-            team = Team.query.get(athlete.team_id)
-            if not team or team.coach_id != current_user_id:
-                return jsonify({'success': False, 'message': 'Unauthorized to log injuries for this athlete'}), 403
-        
-        elif user.role == 'athlete':
-            if athlete.user_id != current_user_id:
-                return jsonify({'success': False, 'message': 'Unauthorized to log injuries for this athlete'}), 403
+                return jsonify({'success': False, 'message': 'Athlete profile not found'}), 404
+            if data.get('athlete_id') and data['athlete_id'] != athlete.id:
+                return jsonify({'success': False, 'message': 'Athletes may only report their own injuries'}), 403
+        elif is_staff:
+            if not data.get('athlete_id'):
+                return jsonify({'success': False, 'message': 'Athlete ID is required'}), 400
+            athlete = Athlete.query.get(data['athlete_id'])
+            if not athlete:
+                return jsonify({'success': False, 'message': 'Athlete not found'}), 404
+            if user.role == 'coach':
+                team = Team.query.get(athlete.team_id)
+                if not team or team.coach_id != current_user_id:
+                    return jsonify({'success': False, 'message': 'Unauthorized to log injuries for this athlete'}), 403
+            for field in ('injury_type', 'body_part', 'severity'):
+                if not isinstance(data.get(field), str) or not data[field].strip():
+                    return jsonify({'success': False, 'message': f'{field.replace("_", " ").capitalize()} is required'}), 400
+        else:
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
         
         # Parse dates
         date_reported = date.today()
@@ -61,46 +144,58 @@ def create_injury():
         injury_context = data.get('injury_context')
         if injury_context not in ['sport_training', 'sport_match', 'other']:
             return jsonify({'success': False, 'message': 'A valid injury context is required'}), 400
-        if injury_context == 'other' and not data.get('injury_context_other', '').strip():
+        context_other = data.get('injury_context_other')
+        if injury_context == 'other' and (not isinstance(context_other, str) or not context_other.strip()):
             return jsonify({'success': False, 'message': 'Please specify where the injury happened'}), 400
+        mechanism = data.get('mechanism')
+        if not isinstance(mechanism, str) or not InjuryMechanism.query.filter_by(
+            name=mechanism.strip(),
+            is_active=True,
+        ).first():
+            return jsonify({'success': False, 'message': 'Select a valid injury mechanism'}), 400
+        if is_staff and data.get('status', 'active') not in ('active', 'recovered'):
+            return jsonify({'success': False, 'message': 'Status must be active or recovered'}), 400
         
         # Check if this is a concussion
-        injury_type_lower = data['injury_type'].lower()
-        is_concussion = data.get('is_concussion', False) or 'concussion' in injury_type_lower
+        injury_type = data.get('injury_type') if is_staff else None
+        injury_type_lower = injury_type.lower() if injury_type else ''
+        is_concussion = is_staff and (
+            data.get('is_concussion', False) or 'concussion' in injury_type_lower
+        )
         
         # Create injury record
         injury = InjuryRecord(
             id=str(uuid.uuid4()),
             athlete_id=athlete.id,
-            injury_type=data['injury_type'],
-            body_part=data['body_part'],
-            side=data.get('side'),
-            severity=data['severity'],
+            injury_type=injury_type or 'Unassessed injury report',
+            body_part=data.get('body_part') if is_staff else 'Unassessed',
+            side=data.get('side') if is_staff else None,
+            severity=data.get('severity') if is_staff else 'unassessed',
             date_reported=date_reported,
             date_occurred=date_occurred,
             injury_context=injury_context,
-            injury_context_other=data.get('injury_context_other'),
-            mechanism=data.get('mechanism'),
-            symptoms=data.get('symptoms'),
-            diagnosis=data.get('diagnosis'),
-            treatment_plan=data.get('treatment_plan'),
-            estimated_recovery_time=data.get('estimated_recovery_time'),
-            status=data.get('status', 'active'),
+            injury_context_other=context_other.strip() if isinstance(context_other, str) else None,
+            mechanism=mechanism.strip(),
+            symptoms=data.get('symptoms') if is_staff else None,
+            diagnosis=data.get('diagnosis') if is_staff else None,
+            treatment_plan=data.get('treatment_plan') if is_staff else None,
+            estimated_recovery_time=data.get('estimated_recovery_time') if is_staff else None,
+            status=data.get('status', 'active') if is_staff else 'active',
             clearance_date=None,
             clearance_notes=None,
             notes=data.get('notes'),
             
             # Concussion-specific fields
             is_concussion=is_concussion,
-            loss_of_consciousness=data.get('loss_of_consciousness', False),
-            loc_duration=data.get('loc_duration'),
-            post_traumatic_amnesia=data.get('post_traumatic_amnesia', False),
-            pta_duration=data.get('pta_duration'),
-            mechanism_of_concussion=data.get('mechanism_of_concussion'),
-            suspected_concussion=data.get('suspected_concussion', False),
-            referred_to_physician=data.get('referred_to_physician', False),
-            physician_name=data.get('physician_name'),
-            physician_contact=data.get('physician_contact'),
+            loss_of_consciousness=data.get('loss_of_consciousness', False) if is_staff else False,
+            loc_duration=data.get('loc_duration') if is_staff else None,
+            post_traumatic_amnesia=data.get('post_traumatic_amnesia', False) if is_staff else False,
+            pta_duration=data.get('pta_duration') if is_staff else None,
+            mechanism_of_concussion=data.get('mechanism_of_concussion') if is_staff else None,
+            suspected_concussion=data.get('suspected_concussion', False) if is_staff else False,
+            referred_to_physician=data.get('referred_to_physician', False) if is_staff else False,
+            physician_name=data.get('physician_name') if is_staff else None,
+            physician_contact=data.get('physician_contact') if is_staff else None,
             
             # RTP protocol fields (initialize as empty)
             rtp_protocol_started=False,
@@ -115,17 +210,22 @@ def create_injury():
         
         # Set clearance date if status is 'recovered'
         if data.get('status') == 'recovered':
-            injury.clearance_date = date.today()
-            injury.clearance_notes = data.get('clearance_notes')
+            if is_staff:
+                injury.clearance_date = date.today()
+                injury.clearance_notes = data.get('clearance_notes')
         
         db.session.add(injury)
         db.session.commit()
         
-        return jsonify({
+        response = {
             'success': True,
             'message': 'Injury record created successfully',
-            'injury': injury.to_dict()
-        }), 201
+        }
+        if is_staff:
+            response['injury'] = injury.to_dict()
+        else:
+            response['report_id'] = injury.id
+        return jsonify(response), 201
         
     except Exception as e:
         db.session.rollback()
@@ -138,32 +238,19 @@ def get_injuries():
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
+        if not user or user.role not in ('admin', 'coach'):
+            return jsonify({'success': False, 'message': 'Medical injury records are available to staff only'}), 403
         
         athlete_id = request.args.get('athlete_id')
+        team_id = request.args.get('team_id')
         status = request.args.get('status')
         severity = request.args.get('severity')
         body_part = request.args.get('body_part')
-        limit = request.args.get('limit', 50, type=int)
+        limit = min(max(request.args.get('limit', 50, type=int) or 50, 1), 200)
         
         injuries = []
         
-        if user.role == 'athlete':
-            # Athlete can only see their own injuries
-            athlete = Athlete.query.filter_by(user_id=current_user_id).first()
-            if athlete:
-                query = InjuryRecord.query.filter_by(athlete_id=athlete.id)
-                
-                # Apply filters
-                if status and status != 'all':
-                    query = query.filter_by(status=status)
-                if severity and severity != 'all':
-                    query = query.filter_by(severity=severity)
-                if body_part and body_part != 'all':
-                    query = query.filter_by(body_part=body_part)
-                
-                injuries = query.order_by(InjuryRecord.date_reported.desc()).limit(limit).all()
-                
-        elif user.role == 'coach':
+        if user.role == 'coach':
             if athlete_id:
                 # Check if coach has access to this athlete
                 athlete = Athlete.query.get(athlete_id)
@@ -173,12 +260,18 @@ def get_injuries():
                 team = Team.query.get(athlete.team_id)
                 if not team or team.coach_id != current_user_id:
                     return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+                if team_id and team_id != team.id:
+                    return jsonify({'success': False, 'message': 'Unauthorized'}), 403
                 
                 query = InjuryRecord.query.filter_by(athlete_id=athlete_id)
             else:
                 # Get all athletes coached by this user
                 teams = Team.query.filter_by(coach_id=current_user_id).all()
                 team_ids = [team.id for team in teams]
+                if team_id:
+                    if team_id not in team_ids:
+                        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+                    team_ids = [team_id]
                 athletes = Athlete.query.filter(Athlete.team_id.in_(team_ids)).all()
                 athlete_ids = [athlete.id for athlete in athletes]
                 
@@ -196,6 +289,21 @@ def get_injuries():
             
         elif user.role == 'admin':
             query = InjuryRecord.query
+            if athlete_id:
+                athlete = Athlete.query.get(athlete_id)
+                if not athlete:
+                    return jsonify({'success': False, 'message': 'Athlete not found'}), 404
+                if team_id and athlete.team_id != team_id:
+                    return jsonify({'success': False, 'message': 'Athlete does not belong to the selected team'}), 400
+                query = query.filter_by(athlete_id=athlete_id)
+            elif team_id:
+                team = Team.query.get(team_id)
+                if not team:
+                    return jsonify({'success': False, 'message': 'Team not found'}), 404
+                athlete_ids = [
+                    athlete.id for athlete in Athlete.query.filter_by(team_id=team_id).all()
+                ]
+                query = query.filter(InjuryRecord.athlete_id.in_(athlete_ids))
             
             # Apply filters
             if status and status != 'all':
@@ -209,7 +317,17 @@ def get_injuries():
         
         return jsonify({
             'success': True,
-            'injuries': [injury.to_dict() for injury in injuries],
+            'injuries': [
+                {
+                    **injury.to_dict(),
+                    'athlete_name': (
+                        f'{injury.athlete.user.name} {injury.athlete.user.surname}'
+                        if injury.athlete and injury.athlete.user else None
+                    ),
+                    'team_id': injury.athlete.team_id if injury.athlete else None,
+                }
+                for injury in injuries
+            ],
             'count': len(injuries)
         })
         
@@ -223,25 +341,20 @@ def get_injury(injury_id):
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
+        if not user or user.role not in ('admin', 'coach'):
+            return jsonify({'success': False, 'message': 'Medical injury records are available to staff only'}), 403
         
         injury = InjuryRecord.query.get(injury_id)
         if not injury:
             return jsonify({'success': False, 'message': 'Injury record not found'}), 404
         
-        # Check permissions
-        can_view = False
-        if user.role == 'admin':
-            can_view = True
-        elif user.role == 'coach':
+        can_view = user.role == 'admin'
+        if user.role == 'coach':
             athlete = Athlete.query.get(injury.athlete_id)
             if athlete:
                 team = Team.query.get(athlete.team_id)
                 if team and team.coach_id == current_user_id:
                     can_view = True
-        elif user.role == 'athlete':
-            athlete = Athlete.query.filter_by(user_id=current_user_id).first()
-            if athlete and athlete.id == injury.athlete_id:
-                can_view = True
         
         if not can_view:
             return jsonify({'success': False, 'message': 'Unauthorized to view this injury record'}), 403
@@ -280,11 +393,36 @@ def update_injury(injury_id):
         if not can_edit:
             return jsonify({'success': False, 'message': 'Unauthorized to update this injury record'}), 403
         
-        data = request.get_json()
+        data = request.get_json() or {}
+        if 'status' in data and data['status'] not in ('active', 'recovered'):
+            return jsonify({'success': False, 'message': 'Status must be active or recovered'}), 400
+
+        if 'mechanism' in data:
+            mechanism = data['mechanism']
+            if not isinstance(mechanism, str) or not mechanism.strip():
+                return jsonify({'success': False, 'message': 'Select a valid injury mechanism'}), 400
+            valid_mechanism = InjuryMechanism.query.filter_by(
+                name=mechanism.strip(),
+                is_active=True,
+            ).first()
+            if not valid_mechanism and mechanism.strip() != injury.mechanism:
+                return jsonify({'success': False, 'message': 'Select a valid injury mechanism'}), 400
+            injury.mechanism = mechanism.strip()
+        if 'injury_context' in data:
+            if data['injury_context'] not in ('sport_training', 'sport_match', 'other'):
+                return jsonify({'success': False, 'message': 'A valid injury context is required'}), 400
+            injury.injury_context = data['injury_context']
+        if 'injury_context_other' in data:
+            context_other = data['injury_context_other']
+            if injury.injury_context == 'other' and (
+                not isinstance(context_other, str) or not context_other.strip()
+            ):
+                return jsonify({'success': False, 'message': 'Please specify where the injury happened'}), 400
+            injury.injury_context_other = context_other.strip() if isinstance(context_other, str) else None
         
         # Update fields
         update_fields = [
-            'injury_type', 'body_part', 'side', 'severity', 'mechanism',
+            'injury_type', 'body_part', 'side', 'severity',
             'symptoms', 'diagnosis', 'treatment_plan', 'estimated_recovery_time',
             'status', 'clearance_notes', 'notes',
             # Concussion fields
@@ -309,15 +447,20 @@ def update_injury(injury_id):
             injury.is_concussion = data['is_concussion']
         
         # Handle date fields
-        if 'date_reported' in data and data['date_reported']:
+        if 'date_reported' in data:
+            if not data['date_reported']:
+                return jsonify({'success': False, 'message': 'date_reported is required'}), 400
             try:
                 injury.date_reported = datetime.strptime(data['date_reported'], '%Y-%m-%d').date()
             except ValueError:
                 return jsonify({'success': False, 'message': 'Invalid date format for date_reported. Use YYYY-MM-DD'}), 400
         
-        if 'date_occurred' in data and data['date_occurred']:
+        if 'date_occurred' in data:
             try:
-                injury.date_occurred = datetime.strptime(data['date_occurred'], '%Y-%m-%d').date()
+                injury.date_occurred = (
+                    datetime.strptime(data['date_occurred'], '%Y-%m-%d').date()
+                    if data['date_occurred'] else None
+                )
             except ValueError:
                 return jsonify({'success': False, 'message': 'Invalid date format for date_occurred. Use YYYY-MM-DD'}), 400
         
@@ -390,13 +533,10 @@ def get_injury_stats(athlete_id):
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
+        if not user or user.role not in ('admin', 'coach'):
+            return jsonify({'success': False, 'message': 'Medical injury records are available to staff only'}), 403
         
-        # Check permissions
-        if user.role == 'athlete':
-            athlete = Athlete.query.filter_by(user_id=current_user_id).first()
-            if not athlete or athlete.id != athlete_id:
-                return jsonify({'success': False, 'message': 'Unauthorized'}), 403
-        elif user.role == 'coach':
+        if user.role == 'coach':
             athlete = Athlete.query.get(athlete_id)
             if not athlete:
                 return jsonify({'success': False, 'message': 'Athlete not found'}), 404

@@ -19,10 +19,18 @@ def main():
             # Athlete logs their own recovery session
             r = c.post('/api/recovery/sessions', json={
                 'athlete_id': athlete_id, 'recovery_type': 'active',
-                'duration_minutes': 30, 'stretching': True, 'ice_bath': False,
+                'date': '2026-03-15', 'duration_minutes': 30,
+                'modalities': ['Active Isolated Stretching', 'Ice bath'],
                 'perceived_recovery': 7,
             }, headers=auth_header(ath_token))
             rec.check('Athlete logs own recovery session', r.status_code == 201)
+            rec.check('Recovery session stores the selected modality list',
+                      r.get_json()['session']['modalities'] == ['Active Isolated Stretching', 'Ice bath'])
+            r = c.post('/api/recovery/sessions', json={
+                'athlete_id': athlete_id, 'duration_minutes': 30,
+                'modalities': ['Foam roll'],
+            }, headers=auth_header(coach_token))
+            rec.check('Coach cannot log recovery on behalf of an athlete', r.status_code == 403)
 
             # Athlete cannot log a recovery session for a teammate
             other_athlete, _, _ = create_athlete(c, coach_token, team_id, 'Uma', 'Unrelated')

@@ -7,6 +7,11 @@ import uuid
 
 bp = Blueprint('concussion', __name__, url_prefix='/api/concussion')
 
+
+def _is_staff_user(user):
+    return bool(user and user.role in ('coach', 'admin'))
+
+
 # Return-to-play protocol stages
 RTP_STAGES = [
     {
@@ -156,6 +161,8 @@ def get_symptom_scores():
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
+        if not _is_staff_user(user):
+            return jsonify({'success': False, 'message': 'Concussion medical records are available to staff only'}), 403
         
         injury_id = request.args.get('injury_id')
         limit = request.args.get('limit', 20, type=int)
@@ -180,10 +187,6 @@ def get_symptom_scores():
             team = Team.query.get(athlete.team_id)
             if team and team.coach_id == current_user_id:
                 can_view = True
-        elif user.role == 'athlete':
-            if athlete.user_id == current_user_id:
-                can_view = True
-        
         if not can_view:
             return jsonify({'success': False, 'message': 'Unauthorized'}), 403
         
@@ -364,6 +367,8 @@ def get_concussion_progress(injury_id):
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
+        if not _is_staff_user(user):
+            return jsonify({'success': False, 'message': 'Concussion medical records are available to staff only'}), 403
         
         # Get injury
         injury = InjuryRecord.query.get(injury_id)
@@ -385,10 +390,6 @@ def get_concussion_progress(injury_id):
             team = Team.query.get(athlete.team_id)
             if team and team.coach_id == current_user_id:
                 can_view = True
-        elif user.role == 'athlete':
-            if athlete.user_id == current_user_id:
-                can_view = True
-        
         if not can_view:
             return jsonify({'success': False, 'message': 'Unauthorized'}), 403
         
@@ -459,25 +460,12 @@ def get_athlete_concussions():
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
+        if not _is_staff_user(user):
+            return jsonify({'success': False, 'message': 'Concussion medical records are available to staff only'}), 403
         
         athlete_id = request.args.get('athlete_id')
         
-        if user.role == 'athlete':
-            # Athlete can only see their own concussions
-            athlete = Athlete.query.filter_by(user_id=current_user_id).first()
-            if not athlete:
-                return jsonify({'success': False, 'message': 'Athlete profile not found'}), 404
-            athlete_id = athlete.id
-            
-            # Get concussions for athlete
-            concussions = InjuryRecord.query.filter_by(
-                athlete_id=athlete_id,
-                is_concussion=True
-            ).order_by(
-                InjuryRecord.date_reported.desc()
-            ).all()
-            
-        elif user.role == 'coach':
+        if user.role == 'coach':
             if not athlete_id:
                 return jsonify({
                     'success': False, 

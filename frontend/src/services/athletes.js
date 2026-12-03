@@ -1,17 +1,20 @@
-import api from './api';
+import api from './api.js';
 
 export const athletes = {
   // Get all athletes (filtered by user role)
   getAll: (params = {}) => {
     const queryParams = new URLSearchParams(params).toString();
-    return api.get(`/athletes${queryParams ? `?${queryParams}` : ''}`);
+    return api.get(`/athletes/${queryParams ? `?${queryParams}` : ''}`);
   },
 
   // Get specific athlete
   getById: (athleteId) => api.get(`/athletes/${athleteId}`),
 
+  exportProfilePdf: (athleteId) =>
+    api.get(`/athletes/${athleteId}/export/pdf`, { responseType: 'blob' }),
+
   // Create new athlete
-  create: (athleteData) => api.post('/athletes', athleteData),
+  create: (athleteData) => api.post('/athletes/', athleteData),
 
   // Update athlete
   update: (athleteId, athleteData) => api.put(`/athletes/${athleteId}`, athleteData),
@@ -30,13 +33,15 @@ export const athletes = {
 
 export const teams = {
   // Get all teams
-  getAll: () => api.get('/teams'),
+  getAll: () => api.get('/teams/'),
 
   // Get specific team
-  getById: (teamId) => api.get(`/teams/${teamId}`),
+  getStats: (teamId) => api.get(`/teams/${teamId}/stats`),
+  exportReportPdf: (teamId) =>
+    api.get(`/teams/${teamId}/export/pdf`, { responseType: 'blob' }),
 
   // Create new team
-  create: (teamData) => api.post('/teams', teamData),
+  create: (teamData) => api.post('/teams/', teamData),
 
   // Update team
   update: (teamId, teamData) => api.put(`/teams/${teamId}`, teamData)

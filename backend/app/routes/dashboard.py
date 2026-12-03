@@ -1,7 +1,8 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
-from app.models import User, Team, Athlete, WellnessEntry, PerformanceTest, Notification
+from app.models import User, Team, Athlete, WellnessEntry, WorkloadSession, PerformanceTest, Notification
+from app.services.acwr import calculate_acwr
 from datetime import date, datetime, timedelta
 from sqlalchemy import func
 
@@ -10,7 +11,7 @@ bp = Blueprint('dashboard', __name__, url_prefix='/api/dashboard')
 @bp.route('/team-overview', methods=['GET'])
 @jwt_required()
 def get_team_overview():
-    """Get comprehensive team overview for coach dashboard"""
+    """Return filtered wellness compliance and risk status for a coach's teams."""
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
@@ -21,9 +22,24 @@ def get_team_overview():
         team_id = request.args.get('team_id')
         sport = request.args.get('sport')
         position = request.args.get('position')
+        today = date.today()
+        try:
+            end_date = date.fromisoformat(request.args.get('end_date', today.isoformat()))
+            start_date = date.fromisoformat(
+                request.args.get('start_date', (end_date - timedelta(days=6)).isoformat())
+            )
+        except ValueError:
+            return jsonify({'success': False, 'message': 'Dates must use YYYY-MM-DD format'}), 400
+        if end_date > today:
+            return jsonify({'success': False, 'message': 'End date cannot be in the future'}), 400
+        if start_date > end_date:
+            return jsonify({'success': False, 'message': 'Start date must not be after end date'}), 400
         
         # Get coach's teams
-        teams = Team.query.filter_by(coach_id=current_user_id).all()
+        coach_teams = Team.query.filter_by(coach_id=current_user_id).all()
+        available_sports = sorted({team.sport for team in coach_teams if team.sport})
+        available_positions = get_all_positions(current_user_id)
+        teams = coach_teams
         
         if team_id:
             # Verify coach has access to this team
@@ -32,16 +48,15 @@ def get_team_overview():
                 return jsonify({'success': False, 'message': 'Team not found or unauthorized'}), 404
             teams = [team]
         
-        today = date.today()
-        seven_days_ago = today - timedelta(days=7)
+        if sport and sport != 'all':
+            teams = [team for team in teams if team.sport == sport]
+
+        seven_days_ago = end_date - timedelta(days=6)
+        date_range_days = (end_date - start_date).days + 1
         
         team_overview = []
         
         for team in teams:
-            # Apply sport filter if specified
-            if sport and sport != 'all' and team.sport != sport:
-                continue
-                
             # Get team athletes
             query = Athlete.query.filter_by(team_id=team.id)
             
@@ -62,27 +77,47 @@ def get_team_overview():
             red_count = yellow_count = green_count = 0
             total_readiness = 0
             readiness_count = 0
+            range_entry_count = 0
             
             for athlete in athletes:
-                # Get today's wellness entry
-                today_entry = WellnessEntry.query.filter_by(
+                # The selected end date is the dashboard's reporting "today".
+                selected_entry = WellnessEntry.query.filter_by(
                     athlete_id=athlete.id,
-                    date=today
+                    date=end_date
                 ).first()
                 
-                # Get entries from last 7 days
+                # Readiness is always averaged across the seven days ending on end_date.
                 recent_entries = WellnessEntry.query.filter(
                     WellnessEntry.athlete_id == athlete.id,
-                    WellnessEntry.date >= seven_days_ago
+                    WellnessEntry.date >= seven_days_ago,
+                    WellnessEntry.date <= end_date,
                 ).order_by(WellnessEntry.date.desc()).all()
+
+                entries_in_range = WellnessEntry.query.filter(
+                    WellnessEntry.athlete_id == athlete.id,
+                    WellnessEntry.date >= start_date,
+                    WellnessEntry.date <= end_date,
+                ).count()
+                range_entry_count += entries_in_range
+
+                latest_entry = WellnessEntry.query.filter(
+                    WellnessEntry.athlete_id == athlete.id,
+                    WellnessEntry.date <= end_date,
+                ).order_by(WellnessEntry.date.desc(), WellnessEntry.created_at.desc()).first()
                 
                 # Get latest performance test
                 latest_test = PerformanceTest.query.filter_by(
                     athlete_id=athlete.id
                 ).order_by(PerformanceTest.test_date.desc()).first()
                 
-                # Calculate athlete flag
-                flag = calculate_athlete_flag(athlete, today_entry, recent_entries, latest_test)
+                acwr_result = calculate_acwr(athlete.id, end_date)
+                flag = calculate_athlete_flag(
+                    athlete,
+                    selected_entry,
+                    recent_entries,
+                    latest_test,
+                    acwr_result,
+                )
                 
                 # Count flags
                 if flag == 'red':
@@ -93,13 +128,17 @@ def get_team_overview():
                     green_count += 1
                 
                 # Calculate readiness average
-                if today_entry and today_entry.readiness_score:
-                    total_readiness += today_entry.readiness_score
+                if selected_entry and selected_entry.readiness_score is not None:
+                    total_readiness += selected_entry.readiness_score
                     readiness_count += 1
                 
                 # Get injury history
                 injury_count = len(athlete.injuries) if athlete.injuries else 0
                 active_injuries = len([i for i in athlete.injuries if i.status == 'active']) if athlete.injuries else 0
+                avg_readiness_7d = (
+                    round(sum(entry.readiness_score or 0 for entry in recent_entries) / len(recent_entries), 1)
+                    if recent_entries else None
+                )
                 
                 athlete_data = {
                     'athlete_id': athlete.id,
@@ -110,22 +149,34 @@ def get_team_overview():
                     'age': athlete.age,
                     'height': athlete.height,
                     'weight': athlete.weight,
-                    'has_submitted_today': today_entry is not None,
-                    'today_readiness': today_entry.readiness_score if today_entry else None,
+                    'has_submitted_today': selected_entry is not None,
+                    'submitted_status': 'submitted' if selected_entry else 'not_submitted',
+                    'today_readiness': selected_entry.readiness_score if selected_entry else None,
+                    'avg_readiness_7d': avg_readiness_7d,
+                    'last_update': (
+                        latest_entry.created_at.isoformat()
+                        if latest_entry and latest_entry.created_at
+                        else latest_entry.date.isoformat() if latest_entry else None
+                    ),
+                    'acwr': acwr_result['acwr'] if acwr_result['risk_level'] != 'insufficient_data' else None,
+                    'acwr_status': acwr_result['risk_level'],
                     'flag': flag,
                     'injury_count': injury_count,
                     'active_injuries': active_injuries,
                     'latest_test_date': latest_test.test_date.isoformat() if latest_test else None,
                     'latest_test_type': latest_test.test_type if latest_test else None,
-                    'compliance_rate': calculate_compliance_rate(athlete, 7),  # 7-day compliance
+                    'compliance_rate': round((entries_in_range / date_range_days) * 100, 1),
                     'trend': calculate_trend(recent_entries)
                 }
                 
                 team_data['athletes'].append(athlete_data)
             
-            # Calculate team compliance (percentage who submitted today)
-            submitted_today = sum(1 for a in team_data['athletes'] if a['has_submitted_today'])
-            team_data['compliance_rate'] = round((submitted_today / team_data['total_athletes']) * 100, 1) if team_data['total_athletes'] > 0 else 0
+            # Compliance counts one expected check-in per athlete per calendar day.
+            expected_entries = team_data['total_athletes'] * date_range_days
+            team_data['compliance_rate'] = (
+                round((range_entry_count / expected_entries) * 100, 1)
+                if expected_entries else 0
+            )
             
             # Calculate team readiness average
             team_data['avg_readiness'] = round(total_readiness / readiness_count, 1) if readiness_count > 0 else 0
@@ -145,9 +196,18 @@ def get_team_overview():
         return jsonify({
             'success': True,
             'teams': team_overview,
+            'date_range': {
+                'start_date': start_date.isoformat(),
+                'end_date': end_date.isoformat(),
+                'days': date_range_days,
+            },
             'filters': {
-                'available_sports': list(set([t.sport for t in teams if t.sport])),
-                'available_positions': get_all_positions(current_user_id)
+                'available_teams': [
+                    {'id': team.id, 'name': team.name, 'sport': team.sport}
+                    for team in coach_teams
+                ],
+                'available_sports': available_sports,
+                'available_positions': available_positions,
             }
         })
         
@@ -161,6 +221,8 @@ def get_athlete_risk_assessment(athlete_id):
     try:
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
+        if not user or user.role not in ('admin', 'coach'):
+            return jsonify({'success': False, 'message': 'Athlete risk reports are available to staff only'}), 403
         
         # Check permissions
         athlete = Athlete.query.get(athlete_id)
@@ -171,8 +233,6 @@ def get_athlete_risk_assessment(athlete_id):
             team = Team.query.get(athlete.team_id)
             if not team or team.coach_id != current_user_id:
                 return jsonify({'success': False, 'message': 'Unauthorized'}), 403
-        elif user.role == 'athlete' and athlete.user_id != current_user_id:
-            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
         
         # Get wellness data (last 30 days)
         thirty_days_ago = date.today() - timedelta(days=30)
@@ -317,143 +377,133 @@ def get_team_risk_summary():
 @bp.route('/workload-analysis/<athlete_id>', methods=['GET'])
 @jwt_required()
 def get_workload_analysis(athlete_id):
-    """Calculate acute:chronic workload ratio for an athlete"""
-    try:
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        
-        # Check permissions
-        athlete = Athlete.query.get(athlete_id)
-        if not athlete:
-            return jsonify({'success': False, 'message': 'Athlete not found'}), 404
-        
-        if user.role == 'coach':
-            team = Team.query.get(athlete.team_id)
-            if not team or team.coach_id != current_user_id:
-                return jsonify({'success': False, 'message': 'Unauthorized'}), 403
-        elif user.role == 'athlete' and athlete.user_id != current_user_id:
+    """Return canonical workload calculations for the athlete."""
+    current_user_id = get_jwt_identity()
+    user = User.query.get(current_user_id)
+    athlete = Athlete.query.get(athlete_id)
+    if not athlete:
+        return jsonify({'success': False, 'message': 'Athlete not found'}), 404
+
+    if user.role == 'coach':
+        team = Team.query.get(athlete.team_id)
+        if not team or team.coach_id != current_user_id:
             return jsonify({'success': False, 'message': 'Unauthorized'}), 403
-        
-        # Get wellness entries with RPE and duration (last 28 days)
-        twenty_eight_days_ago = date.today() - timedelta(days=28)
-        entries = WellnessEntry.query.filter(
-            WellnessEntry.athlete_id == athlete_id,
-            WellnessEntry.date >= twenty_eight_days_ago,
-            WellnessEntry.previous_session_rpe.isnot(None),
-            WellnessEntry.previous_session_duration.isnot(None)
-        ).order_by(WellnessEntry.date.asc()).all()
-        
-        if not entries:
-            return jsonify({
-                'success': True,
-                'message': 'No workload data available',
-                'analysis': None
-            })
-        
-        # Calculate daily workload (RPE × Duration)
-        daily_loads = []
-        for entry in entries:
-            if entry.previous_session_rpe and entry.previous_session_duration:
-                load = entry.previous_session_rpe * entry.previous_session_duration
-                daily_loads.append({
-                    'date': entry.date.isoformat(),
-                    'rpe': entry.previous_session_rpe,
-                    'duration': entry.previous_session_duration,
-                    'load': load
-                })
-        
-        # Calculate acute workload (last 7 days)
-        acute_load = sum(d['load'] for d in daily_loads[-7:]) if len(daily_loads) >= 7 else 0
-        
-        # Calculate chronic workload (last 28 days)
-        chronic_load = sum(d['load'] for d in daily_loads) / 4 if len(daily_loads) >= 4 else 0  # Average weekly over 4 weeks
-        
-        # Calculate ACWR
-        acwr = acute_load / chronic_load if chronic_load > 0 else 0
-        
-        # Determine risk level
-        if acwr > 1.5:
-            acwr_risk = 'high'
-            acwr_flag = 'red'
-        elif acwr > 1.2:
-            acwr_risk = 'moderate'
-            acwr_flag = 'yellow'
-        elif acwr < 0.8:
-            acwr_risk = 'low'  # Under-training
-            acwr_flag = 'yellow'
-        else:
-            acwr_risk = 'optimal'
-            acwr_flag = 'green'
-        
-        # Calculate monotony (standard deviation of daily loads)
-        if len(daily_loads) >= 7:
-            loads = [d['load'] for d in daily_loads[-7:]]
-            avg_load = sum(loads) / len(loads)
-            if avg_load > 0:
-                variance = sum((l - avg_load) ** 2 for l in loads) / len(loads)
-                monotony = avg_load / (variance ** 0.5) if variance > 0 else 0
-            else:
-                monotony = 0
-        else:
-            monotony = 0
-        
-        return jsonify({
-            'success': True,
-            'analysis': {
-                'athlete': {
-                    'id': athlete.id,
-                    'name': f"{athlete.user.name} {athlete.user.surname}"
-                },
-                'daily_loads': daily_loads,
-                'acute_load': round(acute_load, 1),
-                'chronic_load': round(chronic_load, 1),
-                'acwr': round(acwr, 2),
-                'acwr_risk': acwr_risk,
-                'acwr_flag': acwr_flag,
-                'monotony': round(monotony, 2) if monotony else 0,
-                'recommendations': generate_workload_recommendations(acwr, monotony, acute_load, chronic_load)
-            }
+    elif user.role == 'athlete' and athlete.user_id != current_user_id:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+    elif user.role not in ('athlete', 'admin'):
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+
+    target_date_value = request.args.get('date')
+    try:
+        target_date = date.fromisoformat(target_date_value) if target_date_value else date.today()
+    except ValueError:
+        return jsonify({'success': False, 'message': 'date must be a valid YYYY-MM-DD date'}), 400
+
+    acwr_result = calculate_acwr(athlete_id, target_date)
+    start_date = target_date - timedelta(days=34)
+    sessions = WorkloadSession.query.filter(
+        WorkloadSession.athlete_id == athlete_id,
+        WorkloadSession.date >= start_date,
+        WorkloadSession.date <= target_date,
+    ).order_by(WorkloadSession.date.asc()).all()
+    entries = WellnessEntry.query.filter(
+        WellnessEntry.athlete_id == athlete_id,
+        WellnessEntry.date >= start_date,
+        WellnessEntry.date <= target_date,
+    ).all()
+
+    session_days = {}
+    for session in sessions:
+        session_days.setdefault(session.date, []).append(session)
+    legacy_loads = {}
+    for entry in entries:
+        if (
+            entry.date not in session_days
+            and entry.previous_session_rpe is not None
+            and entry.previous_session_duration is not None
+        ):
+            legacy_loads[entry.date] = (
+                entry.previous_session_rpe * entry.previous_session_duration
+            )
+
+    daily_loads = []
+    for offset in range(35):
+        day = start_date + timedelta(days=offset)
+        day_sessions = session_days.get(day, [])
+        load = sum(
+            session.workload_score
+            if session.workload_score is not None
+            else session.calculate_workload_score() or 0
+            for session in day_sessions
+        ) + legacy_loads.get(day, 0)
+        daily_loads.append({
+            'date': day.isoformat(),
+            'load': round(load, 1),
+            'sessions': [session.to_dict() for session in day_sessions],
         })
-        
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
+
+    if acwr_result['risk_level'] == 'insufficient_data':
+        acwr_flag = 'gray'
+    elif acwr_result['risk_level'] == 'high':
+        acwr_flag = 'red'
+    elif acwr_result['risk_level'] in ('moderate', 'detraining'):
+        acwr_flag = 'yellow'
+    else:
+        acwr_flag = 'green'
+
+    return jsonify({
+        'success': True,
+        'analysis': {
+            'athlete': {
+                'id': athlete.id,
+                'name': f"{athlete.user.name} {athlete.user.surname}",
+            },
+            'daily_loads': daily_loads,
+            'acute_load': acwr_result['acute_workload'],
+            'chronic_load': acwr_result['chronic_workload'],
+            'acwr': acwr_result['acwr'],
+            'acwr_risk': acwr_result['risk_level'],
+            'acwr_flag': acwr_flag,
+            'zone': acwr_result['zone'],
+            'data_status': acwr_result['data_status'],
+            'insufficient_reason': acwr_result['insufficient_reason'],
+            'available_history_days': acwr_result['available_history_days'],
+            'thresholds': acwr_result['thresholds'],
+        },
+    })
 
 # Helper functions for risk calculation
-def calculate_athlete_flag(athlete, today_entry, recent_entries, latest_test):
+def calculate_athlete_flag(athlete, today_entry, recent_entries, latest_test, acwr_result=None):
     """Calculate red/yellow/green flag for an athlete"""
-    if not today_entry:
-        return 'yellow'  # No submission today
-    
-    readiness = today_entry.readiness_score or 0
-    
-    # Red flags
-    if readiness <= 4:
+    thresholds = current_app.config.get('WELLNESS_FLAG_THRESHOLDS', {})
+    red_readiness_max = thresholds.get('readiness_red_max', 4)
+    yellow_readiness_max = thresholds.get('readiness_yellow_max', 7)
+    has_acwr = bool(acwr_result and acwr_result.get('chronic_workload', 0) > 0)
+    acwr = acwr_result.get('acwr') if has_acwr else None
+
+    if acwr is not None and acwr > thresholds.get('acwr_red_min', 1.5):
         return 'red'
-    
+
+    readiness = today_entry.readiness_score if today_entry else None
+    if readiness is not None and readiness <= red_readiness_max:
+        return 'red'
+
     # Check for recent downward trend
     if len(recent_entries) >= 3:
         recent_scores = [e.readiness_score or 0 for e in recent_entries[:3]]
         if all(recent_scores[i] < recent_scores[i-1] for i in range(1, len(recent_scores))):
             return 'red'
-    
-    # Check for high stress or soreness
-    if today_entry.stress_level and today_entry.stress_level >= 4:
+
+    if any(injury.status == 'active' for injury in athlete.injuries):
         return 'yellow'
-    
-    if today_entry.muscle_soreness and today_entry.muscle_soreness >= 4:
+    if readiness is None or readiness <= yellow_readiness_max:
         return 'yellow'
-    
-    # Check sleep
-    if today_entry.sleep_hours and today_entry.sleep_hours < 6:
+    if acwr is not None and (
+        acwr < thresholds.get('acwr_undertraining_max', 0.8)
+        or acwr >= thresholds.get('acwr_yellow_min', 1.3)
+    ):
         return 'yellow'
-    
-    # Check for active injuries
-    if athlete.injuries:
-        active_injuries = [i for i in athlete.injuries if i.status == 'active']
-        if active_injuries:
-            return 'yellow'
-    
-    # Green if none of the above
+
     return 'green'
 
 def calculate_compliance_rate(athlete, days):
@@ -731,51 +781,6 @@ def get_concerns(athlete, today_entry):
     
     return concerns
 
-def generate_workload_recommendations(acwr, monotony, acute_load, chronic_load):
-    """Generate workload-specific recommendations"""
-    recommendations = []
-    
-    if acwr > 1.5:
-        recommendations.append({
-            'priority': 'high',
-            'action': 'Significant reduction in training load required (30-50%)',
-            'reason': f'High ACWR ({acwr:.2f}) indicates excessive load increase'
-        })
-    elif acwr > 1.2:
-        recommendations.append({
-            'priority': 'medium',
-            'action': 'Consider reducing training load by 10-20%',
-            'reason': f'Moderately high ACWR ({acwr:.2f})'
-        })
-    elif acwr < 0.8:
-        recommendations.append({
-            'priority': 'medium',
-            'action': 'Consider gradual increase in training load',
-            'reason': f'Low ACWR ({acwr:.2f}) indicates potential detraining'
-        })
-    else:
-        recommendations.append({
-            'priority': 'low',
-            'action': 'Maintain current training load',
-            'reason': f'Optimal ACWR ({acwr:.2f})'
-        })
-    
-    if monotony > 2.0:
-        recommendations.append({
-            'priority': 'medium',
-            'action': 'Increase training variation to reduce monotony',
-            'reason': f'High training monotony ({monotony:.2f})'
-        })
-    
-    if acute_load > 5000:  # Arbitrary threshold, adjust based on sport
-        recommendations.append({
-            'priority': 'medium',
-            'action': 'Monitor for signs of overtraining',
-            'reason': f'High acute workload ({acute_load:.0f} units)'
-        })
-    
-    return recommendations
-
 @bp.route('/notifications', methods=['GET'])
 @jwt_required()
 def get_notifications():
@@ -813,3 +818,19 @@ def get_notifications():
         'success': True,
         'notifications': notifications
     })
+
+
+@bp.route('/notifications/<notification_id>/read', methods=['POST'])
+@jwt_required()
+def mark_notification_read(notification_id):
+    """Mark one of the current user's stored notifications as read."""
+    current_user_id = get_jwt_identity()
+    notification = Notification.query.get(notification_id)
+    if not notification:
+        return jsonify({'success': False, 'message': 'Notification not found'}), 404
+    if notification.user_id != current_user_id:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+
+    notification.is_read = True
+    db.session.commit()
+    return jsonify({'success': True, 'notification': notification.to_dict()})

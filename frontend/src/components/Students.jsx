@@ -13,6 +13,8 @@ const EMPTY_FORM = {
   class_group: '',
   team_id: '',
   position: '',
+  summer_sporting_code: '',
+  winter_sporting_code: '',
 };
 
 const Students = () => {
@@ -157,8 +159,9 @@ const Students = () => {
                   </p>
                   <p className="truncate text-sm text-gray-500 dark:text-gray-400">
                     {[
-                      a.grade_level ? `Grade ${a.grade_level}${a.class_group || ''}` : null,
                       a.position,
+                      a.summer_sporting_code ? `Summer: ${a.summer_sporting_code}` : null,
+                      a.winter_sporting_code ? `Winter: ${a.winter_sporting_code}` : null,
                       teamName(a.team_id),
                     ]
                       .filter(Boolean)
@@ -211,6 +214,16 @@ const Students = () => {
                 <input name="surname" value={form.surname} onChange={handleChange} className="input-field" required />
               </div>
             </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="label">Summer sporting code</label>
+                <input name="summer_sporting_code" value={form.summer_sporting_code} onChange={handleChange} className="input-field" maxLength={100} />
+              </div>
+              <div>
+                <label className="label">Winter sporting code</label>
+                <input name="winter_sporting_code" value={form.winter_sporting_code} onChange={handleChange} className="input-field" maxLength={100} />
+              </div>
+            </div>
             <div>
               <label className="label">Email</label>
               <input type="email" name="email" value={form.email} onChange={handleChange} className="input-field" />
@@ -229,7 +242,7 @@ const Students = () => {
               <div>
                 <label className="label">Sex</label>
                 <select name="sex" value={form.sex} onChange={handleChange} className="input-field">
-                  <option value="">—</option>
+                  <option value="">-</option>
                   <option value="female">Female</option>
                   <option value="male">Male</option>
                   <option value="other">Other</option>

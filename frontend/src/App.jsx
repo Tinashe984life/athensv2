@@ -14,6 +14,14 @@ import Performance from './components/Performance';
 import SportsManager from './components/SportsManager';
 import AdminPanel from './components/AdminPanel';
 import Profile from './components/Profile';
+import Wellness from './components/Wellness';
+import CoachWellness from './components/CoachWellness';
+import WorkloadDashboard from './components/WorkloadDashboard';
+import Monotony from './components/Monotony';
+import Recovery from './components/Recovery';
+import InjuryReport from './components/InjuryReport';
+import Injuries from './components/Injuries';
+import ConcussionReferral from './components/ConcussionReferral';
 
 function AppRoutes() {
   const { adoptUser } = useTheme();
@@ -63,12 +71,30 @@ function AppRoutes() {
             path="students"
             element={isStaff ? <Students user={user} /> : <Navigate to="/dashboard" replace />}
           />
-          <Route path="students/:athleteId" element={<StudentDetail user={user} />} />
+          <Route
+            path="students/:athleteId"
+            element={isStaff ? <StudentDetail user={user} /> : <Navigate to="/dashboard" replace />}
+          />
           <Route
             path="teams"
             element={isStaff ? <Teams user={user} /> : <Navigate to="/dashboard" replace />}
           />
           <Route path="sessions" element={<Sessions user={user} />} />
+          <Route path="workload" element={<WorkloadDashboard user={user} />} />
+          <Route path="monotony" element={<Monotony user={user} />} />
+          <Route
+            path="recovery"
+            element={user?.role === 'athlete' ? <Recovery /> : <Navigate to="/dashboard" replace />}
+          />
+          <Route
+            path="injury-report"
+            element={user?.role === 'athlete' ? <InjuryReport /> : <Navigate to="/dashboard" replace />}
+          />
+          <Route
+            path="injuries"
+            element={isStaff ? <Injuries user={user} /> : <Navigate to="/dashboard" replace />}
+          />
+          <Route path="concussion" element={<ConcussionReferral />} />
           <Route path="performance" element={<Performance user={user} />} />
           <Route
             path="sports"
@@ -77,6 +103,14 @@ function AppRoutes() {
           <Route
             path="admin"
             element={user?.role === 'admin' ? <AdminPanel user={user} /> : <Navigate to="/dashboard" replace />}
+          />
+          <Route
+            path="wellness"
+            element={user?.role === 'athlete' ? <Wellness user={user} /> : <Navigate to="/dashboard" replace />}
+          />
+          <Route
+            path="coach-wellness"
+            element={user?.role === 'coach' ? <CoachWellness user={user} /> : <Navigate to="/dashboard" replace />}
           />
           <Route path="profile" element={<Profile user={user} onUserUpdate={handleUserUpdate} />} />
         </Route>

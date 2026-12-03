@@ -12,6 +12,7 @@ import {
 import { athletes, teams } from '../services/athletes';
 import { sports } from '../services/sports';
 import { workload } from '../services/workload';
+import { recovery } from '../services/recovery';
 import { users } from '../services/users';
 import { PageHeader, PageLoader, EmptyState, Alert, Avatar, Modal, SESSION_TYPE_META } from './ui';
 
@@ -19,6 +20,7 @@ const TABS = [
   { id: 'profile', label: 'Profile' },
   { id: 'performance', label: 'Performance' },
   { id: 'sessions', label: 'Sessions' },
+  { id: 'recovery', label: 'Recovery' },
 ];
 
 const PROFILE_FIELDS = [
@@ -29,13 +31,15 @@ const PROFILE_FIELDS = [
   ['grade_level', 'Grade', 'number'],
   ['class_group', 'Class', 'text'],
   ['position', 'Position', 'text'],
+  ['summer_sporting_code', 'Summer sporting code', 'text'],
+  ['winter_sporting_code', 'Winter sporting code', 'text'],
   ['jersey_number', 'Jersey #', 'number'],
   ['height', 'Height (cm)', 'number'],
   ['weight', 'Weight (kg)', 'number'],
 ];
 
 function formatDate(iso) {
-  if (!iso) return '—';
+  if (!iso) return '-';
   return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
@@ -56,8 +60,10 @@ const StudentDetail = ({ user }) => {
   const [selectedMetric, setSelectedMetric] = useState(null);
   const [chartRecords, setChartRecords] = useState([]);
   const [sessions, setSessions] = useState([]);
+  const [recoverySessions, setRecoverySessions] = useState([]);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const photoRef = useRef(null);
 
   const handlePhoto = async (e) => {
@@ -95,6 +101,19 @@ const StudentDetail = ({ user }) => {
         setTeamList(tRes?.data?.teams || []);
         setSummaries(sRes.data?.summaries || []);
         setSessions(sessRes.success ? sessRes.sessions || [] : []);
+        if (isStaff) {
+          try {
+            const recoveryResponse = await recovery.getAthleteSessions(athleteId);
+            if (!cancelled) setRecoverySessions(recoveryResponse.data?.sessions || []);
+          } catch (recoveryError) {
+            if (!cancelled) {
+              setMessage({
+                type: 'error',
+                text: recoveryError.response?.data?.message || 'Could not load recovery history.',
+              });
+            }
+          }
+        }
       } catch (err) {
         console.error('Error loading student:', err);
       } finally {
@@ -135,6 +154,8 @@ const StudentDetail = ({ user }) => {
       grade_level: athlete.grade_level ?? '',
       class_group: athlete.class_group || '',
       position: athlete.position || '',
+      summer_sporting_code: athlete.summer_sporting_code || '',
+      winter_sporting_code: athlete.winter_sporting_code || '',
       jersey_number: athlete.jersey_number ?? '',
       height: athlete.height ?? '',
       weight: athlete.weight ?? '',
@@ -180,6 +201,26 @@ const StudentDetail = ({ user }) => {
     } catch (err) {
       setMessage({ type: 'error', text: err.response?.data?.message || 'Failed to delete student.' });
       setConfirmDelete(false);
+    }
+  };
+
+  const handleProfilePdf = async () => {
+    setExportingPdf(true);
+    setMessage(null);
+    try {
+      const response = await athletes.exportProfilePdf(athleteId);
+      const url = URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `athlete-profile-${athleteId}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setMessage({ type: 'error', text: err.response?.data?.message || 'Failed to download the profile PDF.' });
+    } finally {
+      setExportingPdf(false);
     }
   };
 
@@ -239,6 +280,11 @@ const StudentDetail = ({ user }) => {
           </div>
         </div>
         <div className="flex gap-2">
+          {isStaff && (
+            <button onClick={handleProfilePdf} disabled={exportingPdf} className="btn-secondary">
+              {exportingPdf ? 'Preparing PDF…' : 'Download PDF'}
+            </button>
+          )}
           {!editing && (
             <button onClick={startEdit} className="btn-primary">
               ✏️ Edit profile
@@ -291,7 +337,7 @@ const StudentDetail = ({ user }) => {
                     >
                       {options.map((o) => (
                         <option key={o} value={o}>
-                          {o ? o[0].toUpperCase() + o.slice(1) : '—'}
+                          {o ? o[0].toUpperCase() + o.slice(1) : '-'}
                         </option>
                       ))}
                     </select>
@@ -358,14 +404,16 @@ const StudentDetail = ({ user }) => {
             <dl className="grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-3">
               {[
                 ['Date of birth', formatDate(athlete.date_of_birth)],
-                ['Age', athlete.age ?? '—'],
-                ['Sex', athlete.sex ? athlete.sex[0].toUpperCase() + athlete.sex.slice(1) : '—'],
-                ['Grade', athlete.grade_level ? `${athlete.grade_level}${athlete.class_group || ''}` : '—'],
+                ['Age', athlete.age ?? '-'],
+                ['Sex', athlete.sex ? athlete.sex[0].toUpperCase() + athlete.sex.slice(1) : '-'],
+                ['Grade', athlete.grade_level ? `${athlete.grade_level}${athlete.class_group || ''}` : '-'],
                 ['Team', teamName],
-                ['Position', athlete.position || '—'],
-                ['Jersey #', athlete.jersey_number ?? '—'],
-                ['Height', athlete.height ? `${athlete.height} cm` : '—'],
-                ['Weight', athlete.weight ? `${athlete.weight} kg` : '—'],
+                ['Position', athlete.position || '-'],
+                ['Summer sporting code', athlete.summer_sporting_code || '-'],
+                ['Winter sporting code', athlete.winter_sporting_code || '-'],
+                ['Jersey #', athlete.jersey_number ?? '-'],
+                ['Height', athlete.height ? `${athlete.height} cm` : '-'],
+                ['Weight', athlete.weight ? `${athlete.weight} kg` : '-'],
               ].map(([k, v]) => (
                 <div key={k}>
                   <dt className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">{k}</dt>
@@ -423,7 +471,7 @@ const StudentDetail = ({ user }) => {
                             : 'badge-gray'
                         }
                       >
-                        {m.trend === 'improving' ? '▲' : m.trend === 'declining' ? '▼' : '—'}
+                        {m.trend === 'improving' ? '▲' : m.trend === 'declining' ? '▼' : '-'}
                       </span>
                     </div>
                     <p className="mt-2 text-2xl font-bold text-gray-900 dark:text-white">
@@ -495,7 +543,7 @@ const StudentDetail = ({ user }) => {
                 {sessions.map((s) => (
                   <tr key={s.id}>
                     <td className="whitespace-nowrap">{formatDate(s.date)}</td>
-                    <td>{s.session_name || '—'}</td>
+                    <td>{s.session_name || '-'}</td>
                     <td>
                       <span className={(SESSION_TYPE_META[s.session_type] || { badge: 'badge-gray' }).badge}>
                         {(SESSION_TYPE_META[s.session_type] || { label: s.session_type }).label}
@@ -503,9 +551,37 @@ const StudentDetail = ({ user }) => {
                     </td>
                     <td>{s.duration_minutes} min</td>
                     <td>{s.perceived_exertion}/10</td>
-                    <td>{s.workload_score ?? '—'}</td>
+                    <td>{s.workload_score ?? '-'}</td>
                   </tr>
                 ))}
+
+      {/* Recovery tab */}
+      {tab === 'recovery' && (
+                recoverySessions.length === 0 ? (
+                  <EmptyState icon="↻" title="No recovery sessions logged" message="Athlete recovery activities will appear here." />
+                ) : (
+                  <div className="space-y-3">
+                    {recoverySessions.map((session) => (
+                      <article key={session.id} className="card">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <h2 className="font-semibold text-gray-900 dark:text-white">{session.session_name || 'Recovery session'}</h2>
+                            <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                              {formatDate(session.date)} · {session.duration_minutes} minutes
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {(session.modalities || []).map((modality) => (
+                              <span key={modality} className="badge-teal">{modality}</span>
+                            ))}
+                          </div>
+                        </div>
+                        {session.notes && <p className="mt-3 whitespace-pre-wrap text-sm text-gray-600 dark:text-gray-300">{session.notes}</p>}
+                      </article>
+                    ))}
+                  </div>
+                )
+      )}
               </tbody>
             </table>
           </div>

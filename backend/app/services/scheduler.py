@@ -1,7 +1,7 @@
 """Background scheduled SQLite backups and wellness reminders."""
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, time as datetime_time
 from zoneinfo import ZoneInfo
 
 _scheduler_started = False
@@ -28,7 +28,7 @@ def _backup_loop(app):
 
 def _wellness_reminder_loop(app):
     timezone_name = app.config.get('SCHOOL_TIMEZONE', 'Africa/Johannesburg')
-    interval_seconds = int(app.config.get('WELLNESS_REMINDER_INTERVAL_SECONDS', 900))
+    interval_seconds = int(app.config.get('WELLNESS_REMINDER_INTERVAL_SECONDS', 60))
     while True:
         now = datetime.now(ZoneInfo(timezone_name))
         with app.app_context():
@@ -42,12 +42,16 @@ def _wellness_reminder_loop(app):
 
 
 def run_wellness_reminder_job(app, now=None):
-    """Create morning reminders when the local school time is before 08:00."""
+    """Create daily reminders at the configured local time, before 08:00."""
     timezone_name = app.config.get('SCHOOL_TIMEZONE', 'Africa/Johannesburg')
     now = now or datetime.now(ZoneInfo(timezone_name))
     if now.tzinfo is None:
         now = now.replace(tzinfo=ZoneInfo(timezone_name))
-    if now.astimezone(ZoneInfo(timezone_name)).hour >= 8:
+    reminder_time = datetime.strptime(app.config.get('WELLNESS_REMINDER_TIME', '07:45'), '%H:%M').time()
+    reminder_at = now.astimezone(ZoneInfo(timezone_name)).time().replace(second=0, microsecond=0)
+    if reminder_time >= datetime_time(8, 0):
+        raise ValueError('WELLNESS_REMINDER_TIME must be earlier than 08:00')
+    if reminder_at < reminder_time or reminder_at >= datetime_time(8, 0):
         return []
 
     from app.services.notifications import create_missing_wellness_reminders

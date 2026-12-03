@@ -25,7 +25,27 @@ def create_app():
     app.config['BACKUP_INTERVAL_HOURS'] = float(os.environ.get('BACKUP_INTERVAL_HOURS', '24') or 0)
     app.config['BACKUP_MAX_KEEP'] = int(os.environ.get('BACKUP_MAX_KEEP', '30'))
     app.config['SCHOOL_TIMEZONE'] = os.environ.get('SCHOOL_TIMEZONE', 'Africa/Johannesburg')
-    app.config['WELLNESS_REMINDER_INTERVAL_SECONDS'] = int(os.environ.get('WELLNESS_REMINDER_INTERVAL_SECONDS', '900'))
+    app.config['WELLNESS_REMINDER_TIME'] = os.environ.get('WELLNESS_REMINDER_TIME', '07:45')
+    app.config['WELLNESS_REMINDER_INTERVAL_SECONDS'] = int(os.environ.get('WELLNESS_REMINDER_INTERVAL_SECONDS', '60'))
+    acwr_thresholds = {
+        'undertraining_upper_bound': float(os.environ.get('ACWR_UNDERTRAINING_UPPER_BOUND', '0.8')),
+        'sweet_spot_upper_bound': float(os.environ.get('ACWR_SWEET_SPOT_UPPER_BOUND', '1.3')),
+        'overtraining_lower_bound': float(os.environ.get('ACWR_OVERTRAINING_LOWER_BOUND', '1.5')),
+    }
+    if not (
+        0 < acwr_thresholds['undertraining_upper_bound']
+        < acwr_thresholds['sweet_spot_upper_bound']
+        < acwr_thresholds['overtraining_lower_bound']
+    ):
+        raise ValueError('ACWR thresholds must be positive and strictly increasing')
+    app.config['ACWR_THRESHOLDS'] = acwr_thresholds
+    app.config['WELLNESS_FLAG_THRESHOLDS'] = {
+        'readiness_red_max': int(os.environ.get('WELLNESS_FLAG_READINESS_RED_MAX', '4')),
+        'readiness_yellow_max': int(os.environ.get('WELLNESS_FLAG_READINESS_YELLOW_MAX', '7')),
+        'acwr_undertraining_max': app.config['ACWR_THRESHOLDS']['undertraining_upper_bound'],
+        'acwr_yellow_min': app.config['ACWR_THRESHOLDS']['sweet_spot_upper_bound'],
+        'acwr_red_min': app.config['ACWR_THRESHOLDS']['overtraining_lower_bound'],
+    }
     app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024  # request size cap (avatar uploads etc.)
     
     # Initialize extensions
@@ -66,13 +86,21 @@ def create_app():
     app.register_blueprint(users_bp)
 
     with app.app_context():
-        from app.services.bootstrap import ensure_super_admin, ensure_default_sports
+        from app.services.bootstrap import (
+            ensure_default_injury_mechanisms,
+            ensure_default_sports,
+            ensure_super_admin,
+        )
         try:
             ensure_super_admin()
         except Exception:
             pass
         try:
             ensure_default_sports()
+        except Exception:
+            pass
+        try:
+            ensure_default_injury_mechanisms()
         except Exception:
             pass
 

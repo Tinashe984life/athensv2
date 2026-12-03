@@ -7,7 +7,7 @@ const FEATURES = [
   {
     icon: '🏃',
     title: 'PE session logging',
-    text: 'Teachers log class PE sessions in seconds — duration, intensity and notes for every student.',
+    text: 'Teachers log class PE sessions in seconds, including duration, intensity and notes for every student.',
   },
   {
     icon: '📊',
@@ -27,7 +27,7 @@ const FEATURES = [
   {
     icon: '🎯',
     title: 'Sport-ready metrics',
-    text: 'Football, Rugby, Cricket, Hockey, Swimming, Netball, Basketball and Athletics — with the metrics coaches actually use.',
+    text: 'Football, Rugby, Cricket, Hockey, Swimming, Netball, Basketball and Athletics, with the metrics coaches actually use.',
   },
   {
     icon: '🌙',
@@ -77,7 +77,7 @@ const Landing = () => {
           </h1>
           <p className="mx-auto mt-6 max-w-2xl text-lg text-gray-600 dark:text-gray-400">
             HER-PACE helps PE teachers and coaches log sessions, track student performance and manage
-            sports teams — while every student watches their own progress grow.
+            sports teams, while every student watches their own progress grow.
           </p>
           <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
             <Link to="/signup" className="btn-primary !px-6 !py-3 !text-base">
@@ -145,7 +145,7 @@ const Landing = () => {
             to="/signup"
             className="mt-8 inline-flex items-center justify-center rounded-xl bg-white px-6 py-3 text-base font-semibold text-accent-700 shadow-sm transition hover:bg-accent-50"
           >
-            Get started — it’s free
+            Get started for free
           </Link>
         </div>
       </section>

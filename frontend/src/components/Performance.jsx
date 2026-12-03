@@ -11,10 +11,11 @@ import {
 } from 'recharts';
 import { athletes } from '../services/athletes';
 import { sports } from '../services/sports';
+import PerformanceAssessment from './PerformanceAssessment';
 import { PageHeader, PageLoader, EmptyState, Alert, Modal } from './ui';
 
 function formatDate(iso) {
-  if (!iso) return '—';
+  if (!iso) return '-';
   return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
@@ -150,12 +151,12 @@ const Performance = ({ user }) => {
         subtitle={
           isStaff
             ? 'Record test results and track progress across every sport.'
-            : 'Your recorded results and progress over time.'
+            : 'Your imported assessment results and progress over time.'
         }
         actions={
-          isStaff && (
-            <button onClick={() => setShowRecord(true)} className="btn-primary">
-              + Record results
+          user.role === 'admin' && (
+            <button onClick={() => setShowRecord(true)} className="btn-secondary">
+              + Manual metric correction
             </button>
           )
         }
@@ -167,14 +168,16 @@ const Performance = ({ user }) => {
         </Alert>
       )}
 
+      <PerformanceAssessment user={user} />
+
       {/* Student: summary cards + chart */}
       {!isStaff && (
         <div className="mb-8 space-y-6">
           {summaries.length === 0 ? (
             <EmptyState
               icon="📊"
-              title="No results yet"
-              message="When your teachers record your test results, your personal progress will appear here."
+              title="No additional sport-metric results"
+              message="Imported assessment results appear in the term-based section above."
             />
           ) : (
             <>
@@ -194,7 +197,7 @@ const Performance = ({ user }) => {
                           m.trend === 'improving' ? 'badge-green' : m.trend === 'declining' ? 'badge-red' : 'badge-gray'
                         }
                       >
-                        {m.trend === 'improving' ? '▲' : m.trend === 'declining' ? '▼' : '—'}
+                        {m.trend === 'improving' ? '▲' : m.trend === 'declining' ? '▼' : '-'}
                       </span>
                     </div>
                     <p className="mt-2 text-2xl font-bold text-gray-900 dark:text-white">
@@ -246,7 +249,7 @@ const Performance = ({ user }) => {
       {/* Recent results */}
       <div className="mb-4 flex items-center justify-between gap-3">
         <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
-          Recent results
+          Additional sport metrics
         </h2>
         <select
           value={filterSport}
@@ -267,11 +270,11 @@ const Performance = ({ user }) => {
         <EmptyState
           icon="📈"
           title="No results recorded"
-          message={isStaff ? 'Record your first test results to start tracking performance.' : 'Results will appear here once recorded.'}
+          message="Sport-metric entries are separate from the term-based master-sheet assessments above."
           action={
-            isStaff && (
-              <button onClick={() => setShowRecord(true)} className="btn-primary">
-                + Record results
+            user.role === 'admin' && (
+              <button onClick={() => setShowRecord(true)} className="btn-secondary">
+                + Manual metric correction
               </button>
             )
           }
@@ -299,7 +302,7 @@ const Performance = ({ user }) => {
                         to={`/dashboard/students/${r.athlete_id}`}
                         className="font-medium text-gray-900 hover:text-accent-600 dark:text-white dark:hover:text-accent-400"
                       >
-                        {r.athlete_name || '—'}
+                        {r.athlete_name || '-'}
                       </Link>
                     </td>
                   )}
@@ -311,7 +314,7 @@ const Performance = ({ user }) => {
                     {r.value}
                     {r.unit ? ` ${r.unit}` : ''}
                   </td>
-                  <td className="max-w-[16rem] truncate pr-6">{r.notes || '—'}</td>
+                  <td className="max-w-[16rem] truncate pr-6">{r.notes || '-'}</td>
                 </tr>
               ))}
             </tbody>
@@ -319,8 +322,8 @@ const Performance = ({ user }) => {
         </div>
       )}
 
-      {/* Record results modal */}
-      <Modal open={showRecord} onClose={() => setShowRecord(false)} title="Record test results" wide>
+      {/* Admin-only manual fallback for sport-metric corrections */}
+      <Modal open={showRecord && user.role === 'admin'} onClose={() => setShowRecord(false)} title="Manual metric correction" wide>
         <form onSubmit={handleRecord} className="space-y-5">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
@@ -375,7 +378,7 @@ const Performance = ({ user }) => {
           {metric && (
             <p className="text-xs text-gray-500 dark:text-gray-400">
               {metric.direction === 'lower' ? '⬇ Lower is better' : '⬆ Higher is better'}
-              {metric.description ? ` — ${metric.description}` : ''}
+              {metric.description ? `: ${metric.description}` : ''}
             </p>
           )}
 
@@ -405,7 +408,7 @@ const Performance = ({ user }) => {
                     value={entries[a.id] ?? ''}
                     onChange={(e) => setEntries((prev) => ({ ...prev, [a.id]: e.target.value }))}
                     className="input-field !w-28 !py-1.5"
-                    placeholder="—"
+                    placeholder="-"
                     aria-label={`Result for ${a.user?.name} ${a.user?.surname}`}
                   />
                 </div>

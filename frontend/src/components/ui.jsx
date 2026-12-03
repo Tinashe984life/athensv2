@@ -58,8 +58,20 @@ export function StatStrip({ items }) {
 export const SESSION_TYPE_META = {
   pe: { label: 'PE Lesson', badge: 'badge-accent', text: '!text-accent-600 dark:!text-accent-400' },
   training: { label: 'Training', badge: 'badge-sky', text: '!text-sky-600 dark:!text-sky-400' },
+  gymnasium: { label: 'Gymnasium session', badge: 'badge-accent', text: '!text-accent-600 dark:!text-accent-400' },
   match: { label: 'Match', badge: 'badge-orange', text: '!text-orange-600 dark:!text-orange-400' },
+  social: { label: 'Social activity', badge: 'badge-teal', text: '!text-teal-600 dark:!text-teal-400' },
+  club_training: { label: 'Club training session', badge: 'badge-sky', text: '!text-sky-600 dark:!text-sky-400' },
+  club_match: { label: 'Club game', badge: 'badge-orange', text: '!text-orange-600 dark:!text-orange-400' },
   recovery: { label: 'Recovery', badge: 'badge-teal', text: '!text-teal-600 dark:!text-teal-400' },
+  training_session: { label: 'Training session', badge: 'badge-sky', text: '!text-sky-600 dark:!text-sky-400' },
+  gymnasium_session: { label: 'Gymnasium session', badge: 'badge-accent', text: '!text-accent-600 dark:!text-accent-400' },
+  gymnasium_training: { label: 'Gymnasium training', badge: 'badge-accent', text: '!text-accent-600 dark:!text-accent-400' },
+  field_training: { label: 'Field training', badge: 'badge-sky', text: '!text-sky-600 dark:!text-sky-400' },
+  game: { label: 'Game', badge: 'badge-orange', text: '!text-orange-600 dark:!text-orange-400' },
+  social_activity: { label: 'Social activity', badge: 'badge-teal', text: '!text-teal-600 dark:!text-teal-400' },
+  club_training_session: { label: 'Club training session', badge: 'badge-sky', text: '!text-sky-600 dark:!text-sky-400' },
+  club_game: { label: 'Club game', badge: 'badge-orange', text: '!text-orange-600 dark:!text-orange-400' },
 };
 
 export function SectionHeader({ label, action }) {

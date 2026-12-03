@@ -159,12 +159,20 @@ class Coach(db.Model):
 # Add these models for future phases (preparing ahead)
 class WellnessEntry(db.Model):
     __tablename__ = 'wellness_entries'
-    
+    __table_args__ = (
+        db.UniqueConstraint('athlete_id', 'date', name='uq_wellness_athlete_date'),
+    )
+
     id = db.Column(db.String(50), primary_key=True, default=lambda: str(uuid.uuid4()))
     athlete_id = db.Column(db.String(50), db.ForeignKey('athletes.id'), nullable=False)
     date = db.Column(db.Date, nullable=False, default=date.today)
     sleep_hours = db.Column(db.Float, nullable=True)  # hours
-    sleep_quality = db.Column(db.Integer, nullable=True)  # 1-5 scale
+    menstrual_cycle = db.Column(db.Boolean, nullable=True)
+    sleep_quality = db.Column(db.Integer, nullable=True)  # 1-10 scale for current check-ins
+    upper_body_soreness = db.Column(db.Integer, nullable=True)  # 1-10 scale
+    lower_body_soreness = db.Column(db.Integer, nullable=True)  # 1-10 scale
+    non_training_stress = db.Column(db.Integer, nullable=True)  # 1-10 scale
+    fatigue = db.Column(db.Integer, nullable=True)  # 1-10 scale
     stress_level = db.Column(db.Integer, nullable=True)  # 1-5 scale
     muscle_soreness = db.Column(db.Integer, nullable=True)  # 1-5 scale
     nutrition_quality = db.Column(db.Integer, nullable=True)  # 1-5 scale
@@ -178,28 +186,8 @@ class WellnessEntry(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     
     def calculate_readiness_score(self):
-        # Simple readiness calculation
-        scores = [
-            self.sleep_quality,
-            self.stress_level,
-            self.muscle_soreness,
-            self.nutrition_quality,
-            self.mood,
-            self.energy_level,
-            self.motivation_level
-        ]
-        valid_scores = [s for s in scores if s is not None]
-        if valid_scores:
-            # Invert stress and soreness (lower is better)
-            adjusted_scores = []
-            for i, score in enumerate(valid_scores):
-                if i in [1, 2]:  # stress and soreness indices
-                    adjusted_scores.append(6 - score)  # invert 1-5 scale
-                else:
-                    adjusted_scores.append(score)
-            avg_score = sum(adjusted_scores) / len(adjusted_scores)
-            return round(avg_score * 2)  # Convert to 1-10 scale
-        return None
+        from app.services.readiness import calculate_readiness_score
+        return calculate_readiness_score(self)
     
     def to_dict(self):
         return {
@@ -207,7 +195,12 @@ class WellnessEntry(db.Model):
             'athlete_id': self.athlete_id,
             'date': self.date.isoformat() if self.date else None,
             'sleep_hours': self.sleep_hours,
+            'menstrual_cycle': self.menstrual_cycle,
             'sleep_quality': self.sleep_quality,
+            'upper_body_soreness': self.upper_body_soreness,
+            'lower_body_soreness': self.lower_body_soreness,
+            'non_training_stress': self.non_training_stress,
+            'fatigue': self.fatigue,
             'stress_level': self.stress_level,
             'muscle_soreness': self.muscle_soreness,
             'nutrition_quality': self.nutrition_quality,
@@ -307,6 +300,7 @@ class PerformanceTest(db.Model):
 
     # Catch-alls: niche InBody bioimpedance detail and pre-computed norm/rating labels
     body_composition_metrics = db.Column(db.JSON, nullable=True)
+    master_sheet_metrics = db.Column(db.JSON, nullable=True)
     norm_ratings = db.Column(db.JSON, nullable=True)
 
     notes = db.Column(db.Text, nullable=True)
@@ -371,6 +365,7 @@ class PerformanceTest(db.Model):
             'y_balance_composite_left': self.y_balance_composite_left,
             'y_balance_composite_right': self.y_balance_composite_right,
             'body_composition_metrics': self.body_composition_metrics,
+            'master_sheet_metrics': self.master_sheet_metrics,
             'norm_ratings': self.norm_ratings,
             'notes': self.notes,
             'created_at': self.created_at.isoformat() if self.created_at else None
@@ -467,6 +462,26 @@ class InjuryRecord(db.Model):
             'rtp_medical_clearance_by': self.rtp_medical_clearance_by
         }
     
+
+class InjuryMechanism(db.Model):
+    __tablename__ = 'injury_mechanisms'
+
+    id = db.Column(db.String(50), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name = db.Column(db.String(100), unique=True, nullable=False)
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'name': self.name,
+            'is_active': self.is_active,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class ConcussionSymptomScore(db.Model):
     __tablename__ = 'concussion_symptom_scores'
     
@@ -589,6 +604,7 @@ class WorkloadSession(db.Model):
     
     id = db.Column(db.String(50), primary_key=True, default=lambda: str(uuid.uuid4()))
     athlete_id = db.Column(db.String(50), db.ForeignKey('athletes.id'), nullable=False)
+    sport_id = db.Column(db.String(50), db.ForeignKey('sports.id'), nullable=True)
     date = db.Column(db.Date, nullable=False, default=date.today)
     
     # Session details
@@ -615,6 +631,7 @@ class WorkloadSession(db.Model):
     
     # Relationships
     athlete = db.relationship('Athlete', backref='workload_sessions', lazy=True)
+    sport = db.relationship('Sport', lazy=True)
     
     def calculate_workload_score(self):
         """Calculate workload as RPE * Duration"""
@@ -626,6 +643,12 @@ class WorkloadSession(db.Model):
         return {
             'id': self.id,
             'athlete_id': self.athlete_id,
+            'sport_id': self.sport_id,
+            'sport_name': (
+                self.sport.name if self.sport
+                else self.athlete.team.sport if self.athlete and self.athlete.team
+                else None
+            ),
             'date': self.date.isoformat() if self.date else None,
             'session_type': self.session_type,
             'session_name': self.session_name,
@@ -822,14 +845,19 @@ class Notification(db.Model):
 
 
 class NormativeBenchmark(db.Model):
-    """Age-banded benchmark thresholds used to classify a raw test score into a rating label."""
+    """Imported demographic norms; no threshold values are bundled with the app."""
     __tablename__ = 'normative_benchmarks'
 
     id = db.Column(db.String(50), primary_key=True, default=lambda: str(uuid.uuid4()))
     test_type = db.Column(db.String(50), nullable=False, index=True)  # e.g. 'sit_and_reach', 'y_balance', 'bleep'
     age = db.Column(db.Integer, nullable=True)  # null when the benchmark applies to all ages
+    age_min = db.Column(db.Integer, nullable=True)
+    age_max = db.Column(db.Integer, nullable=True)
+    gender = db.Column(db.String(20), nullable=True)
+    sport = db.Column(db.String(100), nullable=True)
     rating_label = db.Column(db.String(30), nullable=False)  # e.g. 'Poor', 'Average', 'Excellent'
     threshold_value = db.Column(db.Float, nullable=False)  # minimum score to achieve this rating
+    direction = db.Column(db.String(10), nullable=True, default='higher')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     def to_dict(self):
@@ -837,8 +865,13 @@ class NormativeBenchmark(db.Model):
             'id': self.id,
             'test_type': self.test_type,
             'age': self.age,
+            'age_min': self.age_min,
+            'age_max': self.age_max,
+            'gender': self.gender,
+            'sport': self.sport,
             'rating_label': self.rating_label,
             'threshold_value': self.threshold_value,
+            'direction': self.direction or 'higher',
         }
 
 

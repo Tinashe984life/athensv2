@@ -8,6 +8,27 @@ import uuid
 
 bp = Blueprint('recovery', __name__, url_prefix='/api/recovery')
 
+RECOVERY_MODALITIES = (
+    'Active Isolated Stretching',
+    'Static stretching',
+    'Dynamic stretching',
+    'Foam roll',
+    'Compression socks',
+    'Compression boots',
+    'Bike ride',
+    'Recovery cool down walk',
+    'Ice bath',
+)
+
+
+def _can_view_recovery(user, athlete):
+    if user.role == 'admin':
+        return True
+    if user.role == 'coach':
+        team = Team.query.filter_by(id=athlete.team_id, coach_id=user.id).first()
+        return team is not None
+    return user.role == 'athlete' and athlete.user_id == user.id
+
 
 @bp.route('/sessions', methods=['POST'])
 @jwt_required()
@@ -16,7 +37,7 @@ def create_recovery_session():
     current_user_id = get_jwt_identity()
     current_user = User.query.get(current_user_id)
     
-    data = request.get_json()
+    data = request.get_json() or {}
     
     # Validate required fields
     if not data.get('athlete_id'):
@@ -26,8 +47,7 @@ def create_recovery_session():
     if not athlete:
         return jsonify({'success': False, 'message': 'Athlete not found'}), 404
     
-    # Check permissions - coach or admin can create for athletes
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if current_user.role != 'athlete' or current_user.id != athlete.user_id:
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
     # Parse prehab exercises if provided
@@ -38,20 +58,41 @@ def create_recovery_session():
     modalities = data.get('modalities', [])
     if not isinstance(modalities, list):
         return jsonify({'success': False, 'message': 'Modalities must be a list'}), 400
+    if not modalities:
+        legacy_modalities = (
+            ('stretching', 'Static stretching'),
+            ('foam_rolling', 'Foam roll'),
+            ('ice_bath', 'Ice bath'),
+            ('compression', 'Compression socks'),
+        )
+        modalities = [label for field, label in legacy_modalities if data.get(field)]
+    if not modalities or any(
+        not isinstance(modality, str) or modality not in RECOVERY_MODALITIES
+        for modality in modalities
+    ):
+        return jsonify({'success': False, 'message': 'Select one or more valid recovery modalities'}), 400
+
+    try:
+        session_date = date.fromisoformat(data.get('date', date.today().isoformat()))
+        duration_minutes = int(data.get('duration_minutes', 0))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': 'Date and duration must be valid'}), 400
+    if not 1 <= duration_minutes <= 600:
+        return jsonify({'success': False, 'message': 'Duration must be between 1 and 600 minutes'}), 400
     
     # Create session
     session = RecoverySession(
         id=str(uuid.uuid4()),
         athlete_id=data['athlete_id'],
-        date=datetime.strptime(data.get('date', date.today().isoformat()), '%Y-%m-%d').date(),
-        recovery_type=data.get('recovery_type', 'active'),
+        date=session_date,
+        recovery_type='recovery',
         session_name=data.get('session_name'),
-        duration_minutes=data.get('duration_minutes', 0),
-        stretching=data.get('stretching', False),
-        foam_rolling=data.get('foam_rolling', False),
-        massage=data.get('massage', False),
-        ice_bath=data.get('ice_bath', False),
-        compression=data.get('compression', False),
+        duration_minutes=duration_minutes,
+        stretching=any('stretch' in modality.lower() for modality in modalities),
+        foam_rolling='Foam roll' in modalities,
+        massage=False,
+        ice_bath='Ice bath' in modalities,
+        compression=any(modality in ('Compression socks', 'Compression boots') for modality in modalities),
         modalities=json.dumps(modalities),
         sleep_quality=data.get('sleep_quality'),
         nutrition_quality=data.get('nutrition_quality'),
@@ -79,9 +120,8 @@ def get_recovery_session(session_id):
     if not session:
         return jsonify({'success': False, 'message': 'Session not found'}), 404
     
-    # Check permissions
     athlete = Athlete.query.get(session.athlete_id)
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_view_recovery(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
     return jsonify({'success': True, 'session': session.to_dict()})
@@ -98,8 +138,7 @@ def get_athlete_recovery_sessions(athlete_id):
     if not athlete:
         return jsonify({'success': False, 'message': 'Athlete not found'}), 404
     
-    # Check permissions
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_view_recovery(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
     # Get query parameters
@@ -110,9 +149,15 @@ def get_athlete_recovery_sessions(athlete_id):
     query = RecoverySession.query.filter_by(athlete_id=athlete_id)
     
     if start_date:
-        query = query.filter(RecoverySession.date >= datetime.strptime(start_date, '%Y-%m-%d').date())
+        try:
+            query = query.filter(RecoverySession.date >= date.fromisoformat(start_date))
+        except ValueError:
+            return jsonify({'success': False, 'message': 'start_date must be YYYY-MM-DD'}), 400
     if end_date:
-        query = query.filter(RecoverySession.date <= datetime.strptime(end_date, '%Y-%m-%d').date())
+        try:
+            query = query.filter(RecoverySession.date <= date.fromisoformat(end_date))
+        except ValueError:
+            return jsonify({'success': False, 'message': 'end_date must be YYYY-MM-DD'}), 400
     if recovery_type:
         query = query.filter(RecoverySession.recovery_type == recovery_type)
     

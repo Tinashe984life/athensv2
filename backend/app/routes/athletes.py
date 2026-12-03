@@ -1,11 +1,21 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, send_file
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
 from app.models import User, Athlete, Team
 import uuid
+from io import BytesIO
 from datetime import datetime
 
 bp = Blueprint('athletes', __name__, url_prefix='/api/athletes')
+
+
+def _serialize_athlete(athlete, include_medical=False):
+    payload = athlete.to_dict()
+    if include_medical:
+        payload['injury_history'] = athlete.injury_history
+        payload['medical_notes'] = athlete.medical_notes
+    return payload
+
 
 @bp.route('/', methods=['GET'])
 @jwt_required()
@@ -54,7 +64,7 @@ def create_athlete():
         if user.role not in ('coach', 'admin'):
             return jsonify({'success': False, 'message': 'Only coaches and admins can create athletes'}), 403
         
-        data = request.get_json()
+        data = request.get_json() or {}
         required_fields = ['name', 'surname']
         for field in required_fields:
             if field not in data:
@@ -162,11 +172,45 @@ def get_athlete(athlete_id):
         
         return jsonify({
             'success': True,
-            'athlete': athlete.to_dict()
+            'athlete': _serialize_athlete(athlete, include_medical=user.role in ('admin', 'coach'))
         })
         
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@bp.route('/<athlete_id>/export/pdf', methods=['GET'])
+@jwt_required()
+def export_athlete_profile_pdf(athlete_id):
+    try:
+        current_user_id = get_jwt_identity()
+        user = User.query.get(current_user_id)
+        athlete = Athlete.query.get(athlete_id)
+        if not user:
+            return jsonify({'success': False, 'message': 'User not found'}), 404
+        if not athlete:
+            return jsonify({'success': False, 'message': 'Athlete not found'}), 404
+
+        can_export = user.role == 'admin' or (
+            user.role == 'athlete' and athlete.user_id == current_user_id
+        )
+        if user.role == 'coach' and athlete.team_id:
+            team = Team.query.get(athlete.team_id)
+            can_export = bool(team and team.coach_id == current_user_id)
+        if not can_export:
+            return jsonify({'success': False, 'message': 'Unauthorized to export this athlete profile'}), 403
+
+        from app.services.pdf_exports import build_athlete_profile_pdf
+        pdf = build_athlete_profile_pdf(athlete)
+        return send_file(
+            BytesIO(pdf),
+            mimetype='application/pdf',
+            as_attachment=True,
+            download_name=f'athlete-profile-{athlete.id}.pdf',
+        )
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
 
 @bp.route('/<athlete_id>', methods=['PUT'])
 @jwt_required()
@@ -190,15 +234,19 @@ def update_athlete(athlete_id):
         if not can_edit:
             return jsonify({'success': False, 'message': 'Unauthorized to edit this athlete'}), 403
         
-        data = request.get_json()
+        data = request.get_json() or {}
+        medical_fields = {'injury_history', 'medical_notes'}
+        if user.role not in ('admin', 'coach') and medical_fields.intersection(data):
+            return jsonify({'success': False, 'message': 'Medical profile fields are editable by staff only'}), 403
         
         # Update athlete fields
         update_fields = [
             'jersey_number', 'age', 'height', 'weight', 'position',
             'summer_sporting_code', 'winter_sporting_code', 'bleep_score',
-            'sport_attendance', 'gym_attendance', 'dominant_side', 'photo_url', 'bio_notes', 'injury_history',
-            'medical_notes'
+            'sport_attendance', 'gym_attendance', 'dominant_side', 'photo_url', 'bio_notes'
         ]
+        if user.role in ('admin', 'coach'):
+            update_fields.extend(medical_fields)
         
         for field in update_fields:
             if field in data:
@@ -229,7 +277,7 @@ def update_athlete(athlete_id):
         return jsonify({
             'success': True,
             'message': 'Athlete updated successfully',
-            'athlete': athlete.to_dict()
+            'athlete': _serialize_athlete(athlete, include_medical=user.role in ('admin', 'coach'))
         })
         
     except Exception as e:

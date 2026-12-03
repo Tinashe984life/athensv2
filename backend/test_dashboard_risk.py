@@ -26,8 +26,21 @@ def main():
 
             # Coach team overview
             r = c.get('/api/dashboard/team-overview', headers=auth_header(coach_token))
+            overview = r.get_json()
             rec.check('Coach views team overview', r.status_code == 200
-                      and r.get_json()['teams'][0]['team_id'] == team_id)
+                      and overview['teams'][0]['team_id'] == team_id)
+            athlete_status = overview['teams'][0]['athletes'][0]
+            rec.check('Wellness dashboard reports missing check-in and ACWR data',
+                      athlete_status['submitted_status'] == 'not_submitted'
+                      and athlete_status['acwr'] is None
+                      and athlete_status['acwr_status'] == 'insufficient_data')
+            rec.check('Wellness dashboard returns date range and team compliance',
+                      overview['date_range']['days'] == 7
+                      and overview['teams'][0]['compliance_rate'] == 0)
+
+            r = c.get('/api/dashboard/team-overview?start_date=2026-02-02&end_date=2026-02-01',
+                      headers=auth_header(coach_token))
+            rec.check('Wellness dashboard rejects reversed date ranges', r.status_code == 400)
 
             # Athlete blocked from team overview
             r = c.get('/api/dashboard/team-overview', headers=auth_header(ath_token))
@@ -37,6 +50,14 @@ def main():
             r = c.get(f'/api/dashboard/athlete-risk/{athlete_id}', headers=auth_header(coach_token))
             rec.check('Coach views athlete risk assessment', r.status_code == 200
                       and 'overall_risk' in r.get_json().get('risk_assessment', {}))
+
+            r = c.get(f'/api/dashboard/workload-analysis/{athlete_id}', headers=auth_header(coach_token))
+            workload_analysis = r.get_json().get('analysis') or {}
+            rec.check('Workload analysis uses canonical ACWR and separates monotony',
+                      r.status_code == 200
+                      and workload_analysis.get('data_status') == 'insufficient_data'
+                      and workload_analysis.get('acwr') is None
+                      and 'monotony' not in workload_analysis)
 
             # Coach views team risk summary
             r = c.get('/api/dashboard/team-risk-summary', headers=auth_header(coach_token))

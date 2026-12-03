@@ -10,9 +10,11 @@ const Teams = ({ user }) => {
   const [sportList, setSportList] = useState([]);
   const [allStudents, setAllStudents] = useState([]);
   const [selected, setSelected] = useState(null); // selected team (with roster)
+  const [selectedStats, setSelectedStats] = useState(null);
   const [showCreate, setShowCreate] = useState(false);
   const [form, setForm] = useState({ name: '', sport: '', season: '' });
   const [saving, setSaving] = useState(false);
+  const [exportingTeam, setExportingTeam] = useState(false);
   const [error, setError] = useState('');
   const [addStudentId, setAddStudentId] = useState('');
 
@@ -36,10 +38,14 @@ const Teams = ({ user }) => {
 
   const openTeam = async (teamId) => {
     try {
-      const res = await teams.getById(teamId);
-      if (res.data?.success) setSelected(res.data.team);
+      const [teamResponse, statsResponse] = await Promise.all([
+        teams.getById(teamId),
+        teams.getStats(teamId),
+      ]);
+      if (teamResponse.data?.success) setSelected(teamResponse.data.team);
+      setSelectedStats(statsResponse.data?.stats || null);
     } catch (err) {
-      console.error('Error loading team:', err);
+      setError(err.response?.data?.message || 'Could not load team details and statistics.');
     }
   };
 
@@ -89,6 +95,27 @@ const Teams = ({ user }) => {
     }
   };
 
+  const handleExportTeamPdf = async () => {
+    if (!selected) return;
+    setExportingTeam(true);
+    setError('');
+    try {
+      const response = await teams.exportReportPdf(selected.id);
+      const url = URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `team-report-${selected.id}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to download the team report.');
+    } finally {
+      setExportingTeam(false);
+    }
+  };
+
   if (loading) return <PageLoader />;
 
   return (
@@ -111,7 +138,7 @@ const Teams = ({ user }) => {
         <EmptyState
           icon="🏆"
           title="No teams yet"
-          message="Create a team for each sport department — Football, Rugby, Netball and more."
+          message="Create a team for each sport department, including Football, Rugby, Netball and more."
           action={
             <button onClick={() => setShowCreate(true)} className="btn-primary">
               + Create team
@@ -161,8 +188,37 @@ const Teams = ({ user }) => {
                       {[selected.sport, selected.season].filter(Boolean).join(' · ')}
                     </p>
                   </div>
-                  <span className="badge-accent">{(selected.athletes || []).length} on roster</span>
+                  <div className="flex items-center gap-2">
+                    <span className="badge-accent">{(selected.athletes || []).length} on roster</span>
+                    {user.role !== 'athlete' && (
+                      <button
+                        onClick={handleExportTeamPdf}
+                        disabled={exportingTeam}
+                        className="btn-secondary !px-3 !py-1.5 !text-xs"
+                      >
+                        {exportingTeam ? 'Preparing…' : 'Download anonymized PDF'}
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                <div className="mb-5 grid gap-3 sm:grid-cols-3">
+                  {[
+                    ['Average beep score', selectedStats?.average_beep_score],
+                    ['Average sport attendance', selectedStats?.average_sport_attendance, true],
+                    ['Average gym attendance', selectedStats?.average_gym_attendance, true],
+                  ].map(([label, value, percentage]) => (
+                    <div key={label} className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
+                      <p className="micro-label">{label}</p>
+                      <p className="mt-1 text-2xl font-bold text-gray-900 dark:text-white">
+                        {value == null ? '-' : `${Number(value).toFixed(percentage ? 1 : 2)}${percentage ? '%' : ''}`}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+                <p className="mb-5 text-xs leading-5 text-gray-500 dark:text-gray-400">
+                  Attendance is a log-based estimate: recorded athlete-session events divided by roster size × distinct team events, grouped by date, type, sport and session name. It excludes session types that are not training or games.
+                </p>
 
                 {/* Add student to roster */}
                 <div className="mb-5 flex gap-2">
@@ -201,7 +257,7 @@ const Teams = ({ user }) => {
                           </Link>
                           <p className="text-xs text-gray-500 dark:text-gray-400">
                             {[a.position, a.jersey_number ? `#${a.jersey_number}` : null].filter(Boolean).join(' · ') ||
-                              '—'}
+                              '-'}
                           </p>
                         </div>
                         <button

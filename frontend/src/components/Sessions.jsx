@@ -1,16 +1,26 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { athletes, teams } from '../services/athletes';
 import { workload } from '../services/workload';
+import { sports } from '../services/sports';
 import { PageHeader, PageLoader, EmptyState, Alert, Modal, SESSION_TYPE_META } from './ui';
 
-const SESSION_TYPES = [
-  { id: 'pe', label: 'PE Lesson', icon: '🏫' },
-  { id: 'training', label: 'Training', icon: '🏋️' },
-  { id: 'match', label: 'Match', icon: '🏆' },
+const STAFF_SESSION_TYPES = [
+  { id: 'gymnasium_training', label: 'Gymnasium training', icon: '🏋️' },
+  { id: 'field_training', label: 'Field training', icon: '🏃' },
+  { id: 'match', label: 'Match/Game', icon: '🏆' },
+];
+
+const ATHLETE_SESSION_TYPES = [
+  { id: 'training_session', label: 'Training session', icon: '🏋️' },
+  { id: 'gymnasium_session', label: 'Gymnasium session', icon: '🏋️' },
+  { id: 'game', label: 'Game', icon: '🏆' },
+  { id: 'social_activity', label: 'Social activity', icon: '🤝' },
+  { id: 'club_training_session', label: 'Club training session', icon: '🏃' },
+  { id: 'club_game', label: 'Club game', icon: '🏆' },
 ];
 
 const EMPTY_FORM = {
-  session_type: 'pe',
+  session_type: 'training_session',
   session_name: '',
   date: new Date().toISOString().slice(0, 10),
   duration_minutes: '',
@@ -22,18 +32,20 @@ const EMPTY_FORM = {
 };
 
 function formatDate(iso) {
-  if (!iso) return '—';
+  if (!iso) return '-';
   return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 const Sessions = ({ user }) => {
   const isStaff = user.role === 'coach' || user.role === 'admin';
+  const sessionTypes = isStaff ? STAFF_SESSION_TYPES : ATHLETE_SESSION_TYPES;
   const [loading, setLoading] = useState(true);
   const [sessions, setSessions] = useState([]);
+  const [availableSports, setAvailableSports] = useState([]);
   const [studentList, setStudentList] = useState([]);
   const [teamList, setTeamList] = useState([]);
   const [showLog, setShowLog] = useState(false);
-  const [form, setForm] = useState(EMPTY_FORM);
+  const [form, setForm] = useState({ ...EMPTY_FORM, session_type: isStaff ? STAFF_SESSION_TYPES[0].id : EMPTY_FORM.session_type });
   const [teamPick, setTeamPick] = useState('');
   const [selectedIds, setSelectedIds] = useState([]);
   const [search, setSearch] = useState('');
@@ -44,11 +56,12 @@ const Sessions = ({ user }) => {
   const load = async () => {
     try {
       setLoading(true);
-      const requests = [workload.listSessions({ limit: 50 })];
+      const requests = [workload.listSessions({ limit: 50 }), sports.getAll()];
       if (isStaff) requests.push(athletes.getAll(), teams.getAll());
       else requests.push(athletes.getAll());
-      const [sessRes, aRes, tRes] = await Promise.all(requests);
+      const [sessRes, sportsRes, aRes, tRes] = await Promise.all(requests);
       setSessions(sessRes.success ? sessRes.sessions || [] : []);
+      setAvailableSports(sportsRes.data?.sports || []);
       setStudentList(aRes?.data?.athletes || []);
       setTeamList(tRes?.data?.teams || []);
     } catch (err) {
@@ -96,6 +109,7 @@ const Sessions = ({ user }) => {
     try {
       const base = {
         session_type: form.session_type,
+        sport_id: form.sport_id || null,
         session_name: form.session_name || undefined,
         date: form.date,
         duration_minutes: parseInt(form.duration_minutes, 10),
@@ -114,7 +128,11 @@ const Sessions = ({ user }) => {
         setMessage({ type: 'error', text: `${failed} of ${targetIds.length} entries failed to save.` });
       } else {
         setShowLog(false);
-        setForm({ ...EMPTY_FORM, date: new Date().toISOString().slice(0, 10) });
+        setForm({
+          ...EMPTY_FORM,
+          session_type: isStaff ? STAFF_SESSION_TYPES[0].id : EMPTY_FORM.session_type,
+          date: new Date().toISOString().slice(0, 10),
+        });
         setSelectedIds([]);
         setTeamPick('');
         setMessage({
@@ -138,8 +156,8 @@ const Sessions = ({ user }) => {
         title="Sessions"
         subtitle={
           isStaff
-            ? 'Log PE lessons, team training and matches for your students.'
-            : 'Your logged PE lessons and training sessions.'
+            ? 'Log gymnasium training, field training or matches for your students.'
+            : 'Log your training, club, game and social activity sessions.'
         }
         actions={
           <button onClick={() => setShowLog(true)} className="btn-primary">
@@ -154,8 +172,8 @@ const Sessions = ({ user }) => {
         </Alert>
       )}
 
-      <div className="mb-5 flex gap-6 border-b border-gray-200 dark:border-gray-800">
-        {[{ id: '', label: 'All' }, ...SESSION_TYPES].map((t) => (
+      <div className="mb-5 flex flex-wrap gap-x-6 gap-y-2 border-b border-gray-200 dark:border-gray-800">
+        {[{ id: '', label: 'All' }, ...sessionTypes].map((t) => (
           <button
             key={t.id}
             onClick={() => setTypeFilter(t.id)}
@@ -190,6 +208,7 @@ const Sessions = ({ user }) => {
                 {isStaff && <th className="pt-5">Student</th>}
                 <th className="pt-5">Session</th>
                 <th className="pt-5">Type</th>
+                <th className="pt-5">Sport</th>
                 <th className="pt-5">Duration</th>
                 <th className="pt-5">RPE</th>
                 <th className="pr-6 pt-5">Load</th>
@@ -199,16 +218,17 @@ const Sessions = ({ user }) => {
               {visibleSessions.map((s) => (
                 <tr key={s.id}>
                   <td className="whitespace-nowrap pl-6">{formatDate(s.date)}</td>
-                  {isStaff && <td>{s.athlete_name || '—'}</td>}
-                  <td>{s.session_name || '—'}</td>
+                  {isStaff && <td>{s.athlete_name || '-'}</td>}
+                  <td>{s.session_name || '-'}</td>
                   <td>
                     <span className={(SESSION_TYPE_META[s.session_type] || { badge: 'badge-gray' }).badge}>
                       {(SESSION_TYPE_META[s.session_type] || { label: s.session_type }).label}
                     </span>
                   </td>
+                  <td>{s.sport_name || '-'}</td>
                   <td>{s.duration_minutes} min</td>
                   <td>{s.perceived_exertion}/10</td>
-                  <td className="pr-6">{s.workload_score ?? '—'}</td>
+                  <td className="pr-6">{s.workload_score ?? '-'}</td>
                 </tr>
               ))}
             </tbody>
@@ -220,8 +240,8 @@ const Sessions = ({ user }) => {
       <Modal open={showLog} onClose={() => setShowLog(false)} title="Log a session" wide={isStaff}>
         <form onSubmit={handleSubmit} className="space-y-5">
           {/* Type */}
-          <div className="grid grid-cols-3 gap-3">
-            {SESSION_TYPES.map((t) => (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {sessionTypes.map((t) => (
               <button
                 key={t.id}
                 type="button"
@@ -240,12 +260,25 @@ const Sessions = ({ user }) => {
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
+              <label className="label">Sport</label>
+              <select
+                value={form.sport_id || ''}
+                onChange={(e) => setForm((p) => ({ ...p, sport_id: e.target.value }))}
+                className="input-field"
+              >
+                <option value="">Select sport (optional)</option>
+                {availableSports.map((sport) => (
+                  <option key={sport.id} value={sport.id}>{sport.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
               <label className="label">Session name</label>
               <input
                 value={form.session_name}
                 onChange={(e) => setForm((p) => ({ ...p, session_name: e.target.value }))}
                 className="input-field"
-                placeholder={form.session_type === 'pe' ? 'e.g. Grade 9 Fitness Circuit' : 'e.g. Passing drills'}
+                placeholder="e.g. Passing drills"
               />
             </div>
             <div>

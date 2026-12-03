@@ -264,8 +264,8 @@ def create_records():
         current_user_id = get_jwt_identity()
         user = User.query.get(current_user_id)
 
-        if not user or user.role not in ('coach', 'admin'):
-            return jsonify({'success': False, 'message': 'Only coaches and admins can record metrics'}), 403
+        if not user or user.role != 'admin':
+            return jsonify({'success': False, 'message': 'Manual metric entry is restricted to admins'}), 403
 
         data = request.get_json() or {}
 

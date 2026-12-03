@@ -8,7 +8,13 @@ const NAV_GROUPS = [
     label: 'Workspace',
     items: [
       { to: '/dashboard', label: 'Overview', end: true },
+      { to: '/dashboard/wellness', label: 'Daily Wellness', athlete: true },
+      { to: '/dashboard/recovery', label: 'Recovery log', athlete: true },
+      { to: '/dashboard/injury-report', label: 'Report an injury', athlete: true },
+      { to: '/dashboard/concussion', label: 'Concussion referral' },
       { to: '/dashboard/sessions', label: 'Sessions' },
+      { to: '/dashboard/workload', label: 'Workload & ACWR' },
+      { to: '/dashboard/monotony', label: 'Training monotony' },
       { to: '/dashboard/performance', label: 'Performance' },
     ],
   },
@@ -17,7 +23,9 @@ const NAV_GROUPS = [
     staff: true,
     items: [
       { to: '/dashboard/students', label: 'Students', staff: true },
+      { to: '/dashboard/injuries', label: 'Injury history', staff: true },
       { to: '/dashboard/teams', label: 'Teams', staff: true },
+      { to: '/dashboard/coach-wellness', label: 'Wellness Dashboard', coach: true },
       { to: '/dashboard/sports', label: 'Sports & Metrics', staff: true },
       { to: '/dashboard/admin', label: 'Admin', admin: true },
     ],
@@ -34,7 +42,13 @@ const AppLayout = ({ user, onLogout }) => {
 
   const groups = NAV_GROUPS.map((g) => ({
     ...g,
-    items: g.items.filter((i) => (!i.staff || isStaff) && (!i.admin || user.role === 'admin')),
+    items: g.items.filter(
+      (i) =>
+        (!i.staff || isStaff) &&
+        (!i.admin || user.role === 'admin') &&
+        (!i.athlete || user.role === 'athlete') &&
+        (!i.coach || user.role === 'coach')
+    ),
   })).filter((g) => g.items.length > 0 && (!g.staff || isStaff));
 
   const handleLogout = () => {

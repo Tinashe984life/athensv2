@@ -1,10 +1,80 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, send_file
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
-from app.models import User, Team, Athlete
+from app.models import User, Team, Athlete, PerformanceTest, WorkloadSession
 import uuid
+from io import BytesIO
 
 bp = Blueprint('teams', __name__, url_prefix='/api/teams')
+
+
+def _session_attendance_category(session_type):
+    session_type = (session_type or '').strip().lower()
+    if 'gym' in session_type:
+        return 'gym'
+    if session_type in {
+        'training', 'training_session', 'club_training', 'club_training_session',
+        'field_training', 'match', 'game', 'club_match', 'club_game',
+    }:
+        return 'sport'
+    return None
+
+
+def _team_statistics(team, roster):
+    roster_ids = {athlete.id for athlete in roster}
+    attendance_events = {'sport': {}, 'gym': {}}
+    sessions = (
+        WorkloadSession.query.filter(WorkloadSession.athlete_id.in_(roster_ids)).all()
+        if roster_ids else []
+    )
+    for session in sessions:
+        category = _session_attendance_category(session.session_type)
+        if not category:
+            continue
+        event_key = (
+            session.date.isoformat() if session.date else '',
+            session.session_type.strip().lower(),
+            session.sport_id or (team.sport or '').strip().lower(),
+            (session.session_name or '').strip().lower(),
+        )
+        attendance_events[category].setdefault(event_key, set()).add(session.athlete_id)
+
+    def average_attendance(category):
+        events = attendance_events[category]
+        denominator = len(roster_ids) * len(events)
+        if not denominator:
+            return None
+        recorded_attendances = sum(len(attendees) for attendees in events.values())
+        return round(recorded_attendances * 100 / denominator, 1)
+
+    latest_beep_scores = {}
+    for test in (
+        PerformanceTest.query
+        .join(Athlete, PerformanceTest.athlete_id == Athlete.id)
+        .filter(Athlete.team_id == team.id)
+        .order_by(PerformanceTest.test_date.desc(), PerformanceTest.created_at.desc())
+        .all()
+    ):
+        beep_score = test.bleep_level
+        if beep_score is None:
+            beep_score = (test.master_sheet_metrics or {}).get('beep_score')
+        if beep_score is not None and test.athlete_id not in latest_beep_scores:
+            latest_beep_scores[test.athlete_id] = beep_score
+
+    for athlete in roster:
+        if athlete.id not in latest_beep_scores and athlete.bleep_score is not None:
+            latest_beep_scores[athlete.id] = athlete.bleep_score
+
+    beep_values = list(latest_beep_scores.values())
+    return {
+        'average_beep_score': round(sum(beep_values) / len(beep_values), 2) if beep_values else None,
+        'average_sport_attendance': average_attendance('sport'),
+        'average_gym_attendance': average_attendance('gym'),
+        'attendance_calculation': (
+            'Logged athlete-session events divided by roster size × distinct team session events, '
+            'using date, session type, sport and session name to identify an event.'
+        ),
+    }
 
 @bp.route('/', methods=['GET'])
 @jwt_required()
@@ -134,6 +204,67 @@ def get_team(team_id):
         
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@bp.route('/<team_id>/stats', methods=['GET'])
+@jwt_required()
+def get_team_stats(team_id):
+    """Return team performance and log-derived attendance averages."""
+    try:
+        current_user_id = get_jwt_identity()
+        user = User.query.get(current_user_id)
+        team = Team.query.get(team_id)
+        if not team:
+            return jsonify({'success': False, 'message': 'Team not found'}), 404
+
+        can_view = (
+            user.role == 'admin'
+            or (user.role == 'coach' and team.coach_id == current_user_id)
+            or (
+                user.role == 'athlete'
+                and Athlete.query.filter_by(user_id=current_user_id, team_id=team_id).first() is not None
+            )
+        )
+        if not can_view:
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+
+        roster = Athlete.query.filter_by(team_id=team_id).all()
+        return jsonify({
+            'success': True,
+            'team_id': team_id,
+            'stats': _team_statistics(team, roster),
+        })
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@bp.route('/<team_id>/export/pdf', methods=['GET'])
+@jwt_required()
+def export_team_report_pdf(team_id):
+    try:
+        current_user_id = get_jwt_identity()
+        user = User.query.get(current_user_id)
+        team = Team.query.get(team_id)
+        if not team:
+            return jsonify({'success': False, 'message': 'Team not found'}), 404
+        if not user or not (
+            user.role == 'admin'
+            or (user.role == 'coach' and team.coach_id == current_user_id)
+        ):
+            return jsonify({'success': False, 'message': 'Unauthorized to export this team report'}), 403
+
+        from app.services.pdf_exports import build_team_report_pdf
+        stats = _team_statistics(team, team.athletes)
+        pdf = build_team_report_pdf(team, stats)
+        return send_file(
+            BytesIO(pdf),
+            mimetype='application/pdf',
+            as_attachment=True,
+            download_name=f'team-report-{team.id}.pdf',
+        )
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
 
 @bp.route('/<team_id>', methods=['PUT'])
 @jwt_required()

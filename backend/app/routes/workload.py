@@ -1,13 +1,45 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
-from datetime import datetime, date, timedelta
+from datetime import date, timedelta
 from app import db
-from app.models import User, Athlete, Team, WorkloadSession, RecoverySession, PrehabRecommendation, WellnessEntry
-from app.services.acwr import calculate_acwr as calculate_canonical_acwr, calculate_team_acwr
-import json
+from app.models import User, Athlete, Team, Sport, WorkloadSession, WellnessEntry
+from app.services.acwr import (
+    calculate_acwr as calculate_canonical_acwr,
+    calculate_acwr_series,
+    calculate_monotony,
+    calculate_team_acwr,
+    calculate_team_acwr_series,
+    get_acwr_thresholds,
+)
 import uuid
 
 bp = Blueprint('workload', __name__, url_prefix='/api/workload')
+
+
+def _can_access_athlete(user, athlete):
+    if user.role == 'admin':
+        return True
+    if user.role == 'coach':
+        return bool(
+            athlete.team_id
+            and Team.query.filter_by(id=athlete.team_id, coach_id=user.id).first()
+        )
+    return user.role == 'athlete' and athlete.user_id == user.id
+
+
+def _parse_iso_date(value, field_name):
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'{field_name} must be a valid YYYY-MM-DD date')
+
+
+def _session_sport_name(session):
+    if session.sport:
+        return session.sport.name
+    if session.athlete and session.athlete.team and session.athlete.team.sport:
+        return session.athlete.team.sport
+    return 'Unspecified'
 
 
 @bp.route('/sessions', methods=['POST'])
@@ -17,7 +49,7 @@ def create_workload_session():
     current_user_id = get_jwt_identity()
     current_user = User.query.get(current_user_id)
     
-    data = request.get_json()
+    data = request.get_json() or {}
     
     # Validate required fields
     if not data.get('athlete_id'):
@@ -27,19 +59,34 @@ def create_workload_session():
     if not athlete:
         return jsonify({'success': False, 'message': 'Athlete not found'}), 404
     
-    # Check permissions - coach or admin can create for athletes
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_access_athlete(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+
+    try:
+        session_date = _parse_iso_date(data.get('date', date.today().isoformat()), 'date')
+        duration_minutes = int(data.get('duration_minutes', 0))
+        perceived_exertion = int(data.get('perceived_exertion', 0))
+    except (ValueError, TypeError) as error:
+        return jsonify({'success': False, 'message': str(error)}), 400
+    if not 1 <= duration_minutes <= 1440:
+        return jsonify({'success': False, 'message': 'Duration must be between 1 and 1440 minutes'}), 400
+    if not 1 <= perceived_exertion <= 10:
+        return jsonify({'success': False, 'message': 'RPE must be between 1 and 10'}), 400
+
+    sport_id = data.get('sport_id')
+    if sport_id and not Sport.query.get(sport_id):
+        return jsonify({'success': False, 'message': 'Sport not found'}), 400
     
     # Create session
     session = WorkloadSession(
         id=str(uuid.uuid4()),
         athlete_id=data['athlete_id'],
-        date=datetime.strptime(data.get('date', date.today().isoformat()), '%Y-%m-%d').date(),
+        date=session_date,
+        sport_id=sport_id or None,
         session_type=data.get('session_type', 'training'),
         session_name=data.get('session_name'),
-        duration_minutes=data.get('duration_minutes', 0),
-        perceived_exertion=data.get('perceived_exertion', 0),
+        duration_minutes=duration_minutes,
+        perceived_exertion=perceived_exertion,
         distance_km=data.get('distance_km'),
         average_hr=data.get('average_hr'),
         max_hr=data.get('max_hr'),
@@ -70,22 +117,34 @@ def list_workload_sessions():
 
     query = WorkloadSession.query
 
-    # Athletes only see their own sessions
+    athlete_id = request.args.get('athlete_id')
+    team_id = request.args.get('team_id')
     if current_user.role == 'athlete':
         athlete = Athlete.query.filter_by(user_id=current_user_id).first()
         if not athlete:
             return jsonify({'success': True, 'sessions': [], 'count': 0})
         query = query.filter(WorkloadSession.athlete_id == athlete.id)
-    else:
-        athlete_id = request.args.get('athlete_id')
-        if athlete_id:
-            query = query.filter(WorkloadSession.athlete_id == athlete_id)
+        if athlete_id and athlete_id != athlete.id:
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+        if team_id and team_id != athlete.team_id:
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+    elif current_user.role == 'coach':
+        team_ids = [team.id for team in Team.query.filter_by(coach_id=current_user_id).all()]
+        query = query.filter(WorkloadSession.athlete.has(Athlete.team_id.in_(team_ids)))
+    elif current_user.role != 'admin':
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
 
-    team_id = request.args.get('team_id')
+    if athlete_id:
+        athlete = Athlete.query.get(athlete_id)
+        if not athlete or not _can_access_athlete(current_user, athlete):
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+        query = query.filter(WorkloadSession.athlete_id == athlete_id)
+
     if team_id:
-        query = query.join(Athlete, WorkloadSession.athlete_id == Athlete.id).filter(
-            Athlete.team_id == team_id
-        )
+        team = Team.query.get(team_id)
+        if not team or (current_user.role == 'coach' and team.coach_id != current_user_id):
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+        query = query.filter(WorkloadSession.athlete.has(Athlete.team_id == team_id))
 
     session_type = request.args.get('session_type')
     if session_type:
@@ -93,12 +152,23 @@ def list_workload_sessions():
 
     start_date = request.args.get('start_date')
     if start_date:
-        query = query.filter(WorkloadSession.date >= datetime.strptime(start_date, '%Y-%m-%d').date())
+        try:
+            start = _parse_iso_date(start_date, 'start_date')
+        except ValueError as error:
+            return jsonify({'success': False, 'message': str(error)}), 400
+        query = query.filter(WorkloadSession.date >= start)
     end_date = request.args.get('end_date')
     if end_date:
-        query = query.filter(WorkloadSession.date <= datetime.strptime(end_date, '%Y-%m-%d').date())
+        try:
+            end = _parse_iso_date(end_date, 'end_date')
+        except ValueError as error:
+            return jsonify({'success': False, 'message': str(error)}), 400
+        query = query.filter(WorkloadSession.date <= end)
 
-    limit = min(int(request.args.get('limit', 50)), 200)
+    try:
+        limit = min(max(int(request.args.get('limit', 50)), 1), 200)
+    except ValueError:
+        return jsonify({'success': False, 'message': 'limit must be an integer'}), 400
 
     sessions = query.order_by(
         WorkloadSession.date.desc(), WorkloadSession.created_at.desc()
@@ -122,9 +192,8 @@ def get_workload_session(session_id):
     if not session:
         return jsonify({'success': False, 'message': 'Session not found'}), 404
     
-    # Check permissions
     athlete = Athlete.query.get(session.athlete_id)
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_access_athlete(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
     return jsonify({'success': True, 'session': session.to_dict()})
@@ -141,8 +210,7 @@ def get_athlete_workload_sessions(athlete_id):
     if not athlete:
         return jsonify({'success': False, 'message': 'Athlete not found'}), 404
     
-    # Check permissions
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_access_athlete(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
     # Get query parameters
@@ -153,9 +221,15 @@ def get_athlete_workload_sessions(athlete_id):
     query = WorkloadSession.query.filter_by(athlete_id=athlete_id)
     
     if start_date:
-        query = query.filter(WorkloadSession.date >= datetime.strptime(start_date, '%Y-%m-%d').date())
+        try:
+            query = query.filter(WorkloadSession.date >= _parse_iso_date(start_date, 'start_date'))
+        except ValueError as error:
+            return jsonify({'success': False, 'message': str(error)}), 400
     if end_date:
-        query = query.filter(WorkloadSession.date <= datetime.strptime(end_date, '%Y-%m-%d').date())
+        try:
+            query = query.filter(WorkloadSession.date <= _parse_iso_date(end_date, 'end_date'))
+        except ValueError as error:
+            return jsonify({'success': False, 'message': str(error)}), 400
     if session_type:
         query = query.filter(WorkloadSession.session_type == session_type)
     
@@ -179,24 +253,43 @@ def update_workload_session(session_id):
     if not session:
         return jsonify({'success': False, 'message': 'Session not found'}), 404
     
-    # Check permissions
     athlete = Athlete.query.get(session.athlete_id)
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_access_athlete(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    data = request.get_json()
+    data = request.get_json() or {}
     
     # Update fields
     if 'date' in data:
-        session.date = datetime.strptime(data['date'], '%Y-%m-%d').date()
+        try:
+            session.date = _parse_iso_date(data['date'], 'date')
+        except ValueError as error:
+            return jsonify({'success': False, 'message': str(error)}), 400
+    if 'sport_id' in data:
+        sport_id = data['sport_id']
+        if sport_id and not Sport.query.get(sport_id):
+            return jsonify({'success': False, 'message': 'Sport not found'}), 400
+        session.sport_id = sport_id or None
     if 'session_type' in data:
         session.session_type = data['session_type']
     if 'session_name' in data:
         session.session_name = data['session_name']
     if 'duration_minutes' in data:
-        session.duration_minutes = data['duration_minutes']
+        try:
+            duration_minutes = int(data['duration_minutes'])
+        except (ValueError, TypeError):
+            return jsonify({'success': False, 'message': 'Duration must be an integer'}), 400
+        if not 1 <= duration_minutes <= 1440:
+            return jsonify({'success': False, 'message': 'Duration must be between 1 and 1440 minutes'}), 400
+        session.duration_minutes = duration_minutes
     if 'perceived_exertion' in data:
-        session.perceived_exertion = data['perceived_exertion']
+        try:
+            perceived_exertion = int(data['perceived_exertion'])
+        except (ValueError, TypeError):
+            return jsonify({'success': False, 'message': 'RPE must be an integer'}), 400
+        if not 1 <= perceived_exertion <= 10:
+            return jsonify({'success': False, 'message': 'RPE must be between 1 and 10'}), 400
+        session.perceived_exertion = perceived_exertion
     if 'distance_km' in data:
         session.distance_km = data['distance_km']
     if 'average_hr' in data:
@@ -236,8 +329,8 @@ def delete_workload_session(session_id):
     if not session:
         return jsonify({'success': False, 'message': 'Session not found'}), 404
     
-    # Check permissions - only coaches and admins can delete
-    if current_user.role == 'athlete':
+    athlete = Athlete.query.get(session.athlete_id)
+    if current_user.role == 'athlete' or not _can_access_athlete(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
     db.session.delete(session)
@@ -257,12 +350,14 @@ def calculate_acwr(athlete_id):
     if not athlete:
         return jsonify({'success': False, 'message': 'Athlete not found'}), 404
     
-    # Check permissions
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_access_athlete(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
-    
-    result = calculate_canonical_acwr(athlete_id, request.args.get('date'))
-    return jsonify({'success': True, **result, 'monotony': 0})
+
+    try:
+        result = calculate_canonical_acwr(athlete_id, request.args.get('date'))
+    except ValueError as error:
+        return jsonify({'success': False, 'message': str(error)}), 400
+    return jsonify({'success': True, **result})
 
 
 @bp.route('/team-acwr/<team_id>', methods=['GET'])
@@ -274,14 +369,67 @@ def calculate_team_acwr_route(team_id):
     team = Team.query.get(team_id)
     if not team:
         return jsonify({'success': False, 'message': 'Team not found'}), 404
-    if current_user.role == 'coach' and team.coach_id != current_user_id:
+    if current_user.role not in ('coach', 'admin') or (
+        current_user.role == 'coach' and team.coach_id != current_user_id
+    ):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
-    if current_user.role == 'athlete':
-        athlete = Athlete.query.filter_by(user_id=current_user_id, team_id=team_id).first()
-        if not athlete:
-            return jsonify({'success': False, 'message': 'Unauthorized'}), 403
 
-    result = calculate_team_acwr(team_id, request.args.get('date'))
+    try:
+        result = calculate_team_acwr(team_id, request.args.get('date'))
+    except ValueError as error:
+        return jsonify({'success': False, 'message': str(error)}), 400
+    return jsonify({'success': True, **result})
+
+
+@bp.route('/team-acwr-trends/<team_id>', methods=['GET'])
+@jwt_required()
+def get_team_acwr_trends(team_id):
+    """Return daily team-average ACWR values for a coach-owned team."""
+    current_user_id = get_jwt_identity()
+    current_user = User.query.get(current_user_id)
+    team = Team.query.get(team_id)
+    if not team:
+        return jsonify({'success': False, 'message': 'Team not found'}), 404
+    if current_user.role not in ('coach', 'admin') or (
+        current_user.role == 'coach' and team.coach_id != current_user_id
+    ):
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+
+    try:
+        end_date = _parse_iso_date(request.args.get('end_date', date.today().isoformat()), 'end_date')
+        days = int(request.args.get('days', 30))
+    except (ValueError, TypeError) as error:
+        return jsonify({'success': False, 'message': str(error)}), 400
+    if not 1 <= days <= 90:
+        return jsonify({'success': False, 'message': 'days must be between 1 and 90'}), 400
+
+    start_date = end_date - timedelta(days=days - 1)
+    try:
+        series = calculate_team_acwr_series(team_id, start_date, end_date)
+    except ValueError as error:
+        return jsonify({'success': False, 'message': str(error)}), 400
+    return jsonify({
+        'success': True,
+        'team_id': team_id,
+        'series': series,
+        'thresholds': get_acwr_thresholds(),
+    })
+
+
+@bp.route('/monotony/<athlete_id>', methods=['GET'])
+@jwt_required()
+def get_athlete_monotony(athlete_id):
+    """Return a separate seven-day training monotony measure for an athlete."""
+    current_user = User.query.get(get_jwt_identity())
+    athlete = Athlete.query.get(athlete_id)
+    if not athlete:
+        return jsonify({'success': False, 'message': 'Athlete not found'}), 404
+    if not _can_access_athlete(current_user, athlete):
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+    try:
+        result = calculate_monotony(athlete_id, request.args.get('date'))
+    except ValueError as error:
+        return jsonify({'success': False, 'message': str(error)}), 400
     return jsonify({'success': True, **result})
 
 
@@ -296,16 +444,17 @@ def get_workload_trends(athlete_id):
     if not athlete:
         return jsonify({'success': False, 'message': 'Athlete not found'}), 404
     
-    # Check permissions
-    if current_user.role == 'athlete' and current_user.id != athlete.user_id:
+    if not _can_access_athlete(current_user, athlete):
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    # Get date range (default: last 30 days)
-    end_date_str = request.args.get('end_date', date.today().isoformat())
-    days_back = int(request.args.get('days', 30))
-    
-    end_date = datetime.strptime(end_date_str, '%Y-%m-%d').date()
-    start_date = end_date - timedelta(days=days_back)
+    try:
+        end_date = _parse_iso_date(request.args.get('end_date', date.today().isoformat()), 'end_date')
+        days_back = int(request.args.get('days', 30))
+    except (ValueError, TypeError) as error:
+        return jsonify({'success': False, 'message': str(error)}), 400
+    if not 1 <= days_back <= 180:
+        return jsonify({'success': False, 'message': 'days must be between 1 and 180'}), 400
+    start_date = end_date - timedelta(days=days_back - 1)
     
     # Get all sessions in date range
     sessions = WorkloadSession.query.filter(
@@ -314,24 +463,36 @@ def get_workload_trends(athlete_id):
         WorkloadSession.date <= end_date
     ).order_by(WorkloadSession.date).all()
     
-    # Group by date
+    # Include zero-load days so charts and rolling totals use calendar days.
     daily_workloads = {}
     daily_sessions = {}
+    current_date = start_date
+    while current_date <= end_date:
+        date_str = current_date.isoformat()
+        daily_workloads[date_str] = 0
+        daily_sessions[date_str] = []
+        current_date += timedelta(days=1)
     
     for session in sessions:
         date_str = session.date.isoformat()
-        if date_str not in daily_workloads:
-            daily_workloads[date_str] = 0
-            daily_sessions[date_str] = []
-        
-        daily_workloads[date_str] += session.workload_score or 0
+        daily_workloads[date_str] += (
+            session.workload_score
+            if session.workload_score is not None
+            else session.calculate_workload_score() or 0
+        )
         daily_sessions[date_str].append({
             'id': session.id,
             'session_name': session.session_name,
             'session_type': session.session_type,
+            'sport_id': session.sport_id,
+            'sport_name': _session_sport_name(session),
             'duration_minutes': session.duration_minutes,
             'perceived_exertion': session.perceived_exertion,
-            'workload_score': session.workload_score
+            'workload_score': (
+                session.workload_score
+                if session.workload_score is not None
+                else session.calculate_workload_score()
+            )
         })
     
     # Get wellness scores for same period
@@ -346,50 +507,18 @@ def get_workload_trends(athlete_id):
         date_str = entry.date.isoformat()
         daily_readiness[date_str] = entry.readiness_score or entry.calculate_readiness_score()
     
-    # Calculate rolling averages for acute (7-day) and chronic (28-day) workload
     dates = sorted(daily_workloads.keys())
-    acute_rolling = []
-    chronic_rolling = []
-    
-    for i, date_str in enumerate(dates):
-        current_date = datetime.strptime(date_str, '%Y-%m-%d').date()
-        
-        # Acute (7-day)
-        acute_start = current_date - timedelta(days=7)
-        acute_sum = 0
-        acute_count = 0
-        
-        for j in range(max(0, i-6), i+1):
-            check_date = datetime.strptime(dates[j], '%Y-%m-%d').date()
-            if check_date >= acute_start:
-                acute_sum += daily_workloads.get(dates[j], 0)
-                acute_count += 1
-        
-        acute_avg = acute_sum / acute_count if acute_count > 0 else 0
-        acute_rolling.append(acute_avg)
-        
-        # Chronic (28-day)
-        chronic_start = current_date - timedelta(days=28)
-        chronic_sum = 0
-        chronic_count = 0
-        
-        for j in range(max(0, i-27), i+1):
-            check_date = datetime.strptime(dates[j], '%Y-%m-%d').date()
-            if check_date >= chronic_start:
-                chronic_sum += daily_workloads.get(dates[j], 0)
-                chronic_count += 1
-        
-        chronic_avg = chronic_sum / chronic_count if chronic_count > 0 else 0
-        chronic_rolling.append(chronic_avg)
-    
-    # Calculate ACWR for each day
-    acwr_values = []
-    for i in range(len(acute_rolling)):
-        if chronic_rolling[i] > 0:
-            acwr = acute_rolling[i] / chronic_rolling[i]
-        else:
-            acwr = 0
-        acwr_values.append(acwr)
+    canonical_series = calculate_acwr_series(athlete_id, start_date, end_date)
+    acute_rolling = [canonical_series[key]['acute_workload'] for key in dates]
+    chronic_rolling = [canonical_series[key]['chronic_workload'] for key in dates]
+    acwr_values = [canonical_series[key]['acwr'] for key in dates]
+
+    sport_breakdown = {}
+    for session in sessions:
+        sport_name = _session_sport_name(session)
+        sport_breakdown[sport_name] = sport_breakdown.get(sport_name, 0) + (
+            session.workload_score or session.calculate_workload_score() or 0
+        )
     
     return jsonify({
         'success': True,
@@ -406,8 +535,13 @@ def get_workload_trends(athlete_id):
             'dates': dates,
             'acute_workload': acute_rolling,
             'chronic_workload': chronic_rolling,
-            'acwr_values': acwr_values
+            'acwr_values': acwr_values,
+            'acwr_status': [canonical_series[key]['data_status'] for key in dates],
         },
+        'sport_breakdown': [
+            {'sport': name, 'workload': round(load, 1)}
+            for name, load in sorted(sport_breakdown.items(), key=lambda item: item[1], reverse=True)
+        ],
         'summary': {
             'total_days': len(dates),
             'total_workload': sum(daily_workloads.values()),

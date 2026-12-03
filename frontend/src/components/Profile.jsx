@@ -13,6 +13,8 @@ const Profile = ({ user, onUserUpdate }) => {
   const [showBgWheel, setShowBgWheel] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [photoMsg, setPhotoMsg] = useState(null); // {type, text}
+  const [profilePdfMsg, setProfilePdfMsg] = useState('');
+  const [exportingProfile, setExportingProfile] = useState(false);
   const fileRef = useRef(null);
 
   useEffect(() => {
@@ -53,6 +55,26 @@ const Profile = ({ user, onUserUpdate }) => {
       setPhotoMsg({ type: 'error', text: err.response?.data?.message || 'Failed to remove picture.' });
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleProfilePdf = async () => {
+    setExportingProfile(true);
+    setProfilePdfMsg('');
+    try {
+      const response = await athletes.exportProfilePdf(myAthleteId);
+      const url = URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `athlete-profile-${myAthleteId}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setProfilePdfMsg(err.response?.data?.message || 'Failed to download the profile PDF.');
+    } finally {
+      setExportingProfile(false);
     }
   };
 
@@ -113,7 +135,7 @@ const Profile = ({ user, onUserUpdate }) => {
           <dl>
             {[
               ['Username', user.username],
-              ['Email', user.email || '—'],
+              ['Email', user.email || '-'],
               ['Role', roleLabel],
             ].map(([k, v]) => (
               <div
@@ -126,9 +148,15 @@ const Profile = ({ user, onUserUpdate }) => {
             ))}
           </dl>
           {user.role === 'athlete' && myAthleteId && (
-            <Link to={`/dashboard/students/${myAthleteId}`} className="btn-primary mt-6 w-full">
-              View & edit my athlete profile
-            </Link>
+            <div className="mt-6 grid gap-2">
+              <Link to={`/dashboard/students/${myAthleteId}`} className="btn-primary w-full">
+                View & edit my athlete profile
+              </Link>
+              <button onClick={handleProfilePdf} disabled={exportingProfile} className="btn-secondary w-full">
+                {exportingProfile ? 'Preparing PDF…' : 'Download profile PDF'}
+              </button>
+              {profilePdfMsg && <Alert type="error">{profilePdfMsg}</Alert>}
+            </div>
           )}
         </div>
 
@@ -239,7 +267,7 @@ const Profile = ({ user, onUserUpdate }) => {
               <HexWheel value={bg} onChange={(hex) => setBg(hex)} />
               <p className="mt-3 text-center text-xs text-gray-500 dark:text-gray-400">
                 The chosen colour is applied as a subtle canvas tint
-                {bg ? ` — ${bg}` : ''}.
+                {bg ? ` (${bg})` : ''}.
               </p>
             </div>
           )}
